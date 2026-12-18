@@ -28,25 +28,25 @@ Desarrollado para funcionar íntegramente en el navegador y desplegarse de forma
 
 ## Capturas de Pantalla
 
-> Capturas reales de la aplicación (versión 2), tomadas sobre la compilación de producción.
+> Capturas reales de la aplicación, tomadas sobre la compilación de producción.
 
-### 1. Editor CAD de planta y trazado con *snap* a canaletas
-> Paleta de elementos, plano milimetrado con reglas métricas, símbolos en planta, cables por categoría (`Cat5e`, `Cat6`, `Cat6a`, `OM3/OM4`) y panel de propiedades con la ocupación de puertos del rack.
+### 1. Editor CAD con varias plantas y etiquetas TIA-606
+> Escenario 4 resuelto, Planta 1: el Rack IDF junto al patinillo, la canaleta del pasillo y las tomas con su etiqueta TIA-606 (`1A-A01`…). A la derecha, el panel del armario con su capacidad de puertos y qué hay en cada uno.
 
-![Editor CAD de cableado estructurado con rack MDF, punto de consolidación, roseta y puestos](docs/screenshots/01-editor-cad.png)
+![Editor CAD en la Planta 1 con el IDF seleccionado y las etiquetas TIA-606](docs/screenshots/01-editor-cad.png)
 
-### 2. Auditoría normativa TIA/EIA-568
-> El plano de demostración coloca el punto de consolidación a 8,5 m del rack: la auditoría avisa de que TIA-568 lo quiere a 15 m o más y señala el puesto que se ha quedado sin cablear.
+### 2. Auditoría normativa TIA/EIA-568 y TIA-569
+> El Escenario 4 sin resolver: las tomas de la Planta 1 bajan en cobre hasta el MDF de la planta baja. La auditoría marca el cableado horizontal entre plantas y la atenuación de Cat6 a 10 Gbps, con la recomendación para cada fallo.
 
-![Informe de auditoría TIA-568 con el aviso del punto de consolidación a menos de 15 m](docs/screenshots/02-auditoria-tia568.png)
+![Auditoría del Escenario 4 con el cableado horizontal entre plantas](docs/screenshots/02-auditoria-tia568.png)
 
 ### 3. Reto CTF superado
-> Al corregir los dos fallos ocultos del Escenario 2 se completa la lista de comprobación y aparece la flag.
+> Con el IDF en la Planta 1, el troncal de fibra por el patinillo y las tomas recableadas, la lista de comprobación queda completa y aparece la flag.
 
-![Escenario 2 resuelto con la flag desbloqueada](docs/screenshots/03-ctf-flag.png)
+![Escenario 4 resuelto con la flag desbloqueada](docs/screenshots/03-ctf-flag.png)
 
 ### 4. Lista de materiales (BOM) y presupuesto
-> Bobinas de 305 m con un 10 % de margen, patch panels de 24/48 puertos, rosetas, canaleta, latiguillos e IVA (21 %), con precios editables y exportación a CSV.
+> Bobinas de 305 m con un 10 % de margen, fibra por metros, patch panels, rosetas, canaleta, latiguillos, sellado cortafuegos del patinillo, armarios e IVA (21 %), con precios editables y exportación a CSV.
 
 ![Lista de materiales con precios editables, IVA y exportación CSV](docs/screenshots/04-bom-presupuesto.png)
 
@@ -54,6 +54,26 @@ Desarrollado para funcionar íntegramente en el navegador y desplegarse de forma
 > En pantallas estrechas el plano queda arriba y la paleta y las propiedades pasan debajo, sin desbordes laterales.
 
 <img src="docs/screenshots/05-movil.png" alt="NetCAD en un móvil" width="300" />
+
+### 6. Mapa de distancias al armario
+> Escenario 3: desde el MDF, la nave pasa de verde (≤ 55 m, Cat6 a 10 Gbps) a ámbar (≤ 90 m) y a rojo (> 90 m). Los puestos del fondo quedan en rojo: hace falta un IDF más cerca. Abajo, la distancia exacta bajo el cursor.
+
+![Mapa de distancias del Escenario 3 en verde, ámbar y rojo](docs/screenshots/06-mapa-distancias.png)
+
+### 7. Llenado de canaletas (TIA-569)
+> La canaleta de la planta baja del Escenario 4 cambiada a minicanal de 20×10 mm: con 6 cables llega al 105,7 % y se marca en rojo en el plano y en el panel, con los límites del 40 % y el 50 %.
+
+![Canaleta seleccionada con el llenado por encima del 50 %](docs/screenshots/07-llenado-canaleta.png)
+
+### 8. Modo examen
+> El mismo plano con «Sin pistas»: ningún cable en rojo, sin contador en la auditoría y, en el panel, solo las medidas. Las incidencias aparecen al pulsar «Comprobar reto».
+
+![Escenario 4 en modo examen con un cable seleccionado](docs/screenshots/08-modo-examen.png)
+
+### 9. Informe para entregar
+> Memoria técnica lista para imprimir o guardar como PDF: proyecto y autor/a editables, resumen, comprobación del reto, plano de cada planta con etiquetas y escala, y después las tablas de enlaces, canaletas, puertos, auditoría y presupuesto.
+
+<img src="docs/screenshots/09-informe.png" alt="Memoria técnica de cableado generada por NetCAD" width="600" />
 
 ---
 
