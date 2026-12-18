@@ -24,6 +24,8 @@ export interface ScenarioDefinition {
   objective: string;
   initialZoom: number;
   initialPan: { x: number; y: number };
+  /** Plantas del edificio (1 si se omite). */
+  floorCount?: number;
   elements: CanvasElement[];
   trayPaths: TrayPath[];
   cables: CableLink[];
@@ -570,6 +572,215 @@ export const SCENARIOS: ScenarioDefinition[] = [
     },
   },
 ];
+
+// ---------------------------------------------------------------------------
+// Escenario 4: edificio de dos plantas con un único patinillo
+// ---------------------------------------------------------------------------
+
+/** Fachadas del edificio (70 m × 11 m) repetidas en cada planta. */
+function buildingWalls(floor: number): CanvasElement[] {
+  const p = `s4-f${floor}`;
+  return [
+    { id: `${p}-wn`, type: 'wall', code: `MUR-${floor}1`, name: 'Fachada Norte', x: 1400, y: 80, width: 2740, height: 18, rotation: 0, floor },
+    { id: `${p}-ws`, type: 'wall', code: `MUR-${floor}2`, name: 'Fachada Sur', x: 1400, y: 520, width: 2740, height: 18, rotation: 0, floor },
+    { id: `${p}-ww`, type: 'wall', code: `MUR-${floor}3`, name: 'Muro Oeste', x: 40, y: 300, width: 458, height: 18, rotation: 90, floor },
+    { id: `${p}-we`, type: 'wall', code: `MUR-${floor}4`, name: 'Muro Este', x: 2760, y: 300, width: 458, height: 18, rotation: 90, floor },
+  ];
+}
+
+function outletWithPc(
+  floor: number,
+  n: string,
+  x: number,
+  label: string
+): CanvasElement[] {
+  return [
+    { id: `s4-to${n}`, type: 'outlet', code: `TO-${n}`, name: `Roseta ${label}`, x, y: 400, width: 34, height: 34, rotation: 0, ports: 2, floor },
+    { id: `s4-pc${n}`, type: 'workstation', code: `PC-${n}`, name: `Puesto ${label}`, x, y: 460, width: 56, height: 46, rotation: 0, ports: 1, floor },
+  ];
+}
+
+function patchCord(n: string): CableLink {
+  return {
+    id: `s4-cpc${n}`,
+    fromId: `s4-to${n}`,
+    toId: `s4-pc${n}`,
+    category: 'Cat6',
+    targetSpeed: '1G',
+    patchCordWaM: 2,
+    patchCordTrM: 0,
+    waypoints: [],
+  };
+}
+
+/** Cableado de partida de la Planta 1: cobre desde el MDF de la planta baja por el patinillo. */
+function horizontalFromGroundFloor(n: string, x: number): CableLink {
+  return {
+    id: `s4-c${n}`,
+    fromId: 's4-mdf',
+    toId: `s4-to${n}`,
+    category: 'Cat6',
+    targetSpeed: '10G',
+    patchCordWaM: 3,
+    patchCordTrM: 2,
+    waypoints: [{ x: 240, y: 280 }, { x: 1400, y: 280 }],
+    snappedToTrayIds: ['s4-tray0', 's4-tray1'],
+    viaRiserId: 's4-pv',
+    waypointsAfter: [{ x: 1400, y: 280 }, { x, y: 280 }],
+  };
+}
+
+const TWO_FLOORS_SCENARIO: ScenarioDefinition = {
+  id: 'ctf_two_floors',
+  shortTitle: 'Escenario 4 (CTF): Dos Plantas',
+  title: 'Escenario 4 (Avanzado CTF) · Edificio de dos plantas con un solo patinillo',
+  difficulty: 'Avanzado CTF',
+  objective:
+    'La Planta 1 no tiene armario: sus 4 tomas bajan en cobre hasta el MDF de la planta baja por el patinillo PV-01. Coloca un Rack IDF en la Planta 1, únelo al MDF con fibra por el patinillo y conecta las tomas de la Planta 1 a ese IDF sin fallos ni advertencias.',
+  initialZoom: 0.3,
+  initialPan: { x: 40, y: 110 },
+  floorCount: 2,
+  elements: [
+    ...buildingWalls(0),
+    ...buildingWalls(1),
+    {
+      id: 's4-pv',
+      type: 'riser',
+      code: 'PV-01',
+      name: 'Patinillo Núcleo',
+      x: 1400,
+      y: 200,
+      width: 44,
+      height: 44,
+      rotation: 0,
+      floorHeightM: 3.5,
+    },
+    {
+      id: 's4-mdf',
+      type: 'rack_mdf',
+      code: 'MDF-01',
+      name: 'Rack MDF Planta Baja',
+      x: 240,
+      y: 200,
+      width: 68,
+      height: 68,
+      rotation: 0,
+      ports: 48,
+      rackUnits: 42,
+      floor: 0,
+    },
+    ...outletWithPc(0, '01', 600, 'Recepción'),
+    ...outletWithPc(0, '02', 900, 'Administración'),
+    ...outletWithPc(1, '11', 300, 'P1 Oeste'),
+    ...outletWithPc(1, '12', 900, 'P1 Centro-Oeste'),
+    ...outletWithPc(1, '13', 1900, 'P1 Centro-Este'),
+    ...outletWithPc(1, '14', 2500, 'P1 Este'),
+  ],
+  trayPaths: [
+    {
+      id: 's4-tray0',
+      code: 'CAN-01',
+      name: 'Pasillo Planta Baja',
+      widthPx: 20,
+      points: [
+        { x: 240, y: 280 },
+        { x: 1400, y: 280 },
+      ],
+      floor: 0,
+    },
+    {
+      id: 's4-tray1',
+      code: 'CAN-11',
+      name: 'Pasillo Planta 1',
+      widthPx: 20,
+      points: [
+        { x: 160, y: 280 },
+        { x: 2640, y: 280 },
+      ],
+      floor: 1,
+    },
+  ],
+  cables: [
+    {
+      id: 's4-c01',
+      fromId: 's4-mdf',
+      toId: 's4-to01',
+      category: 'Cat6a',
+      targetSpeed: '10G',
+      patchCordWaM: 3,
+      patchCordTrM: 2,
+      waypoints: [{ x: 240, y: 280 }, { x: 600, y: 280 }],
+      snappedToTrayIds: ['s4-tray0'],
+    },
+    {
+      id: 's4-c02',
+      fromId: 's4-mdf',
+      toId: 's4-to02',
+      category: 'Cat6a',
+      targetSpeed: '10G',
+      patchCordWaM: 3,
+      patchCordTrM: 2,
+      waypoints: [{ x: 240, y: 280 }, { x: 900, y: 280 }],
+      snappedToTrayIds: ['s4-tray0'],
+    },
+    patchCord('01'),
+    patchCord('02'),
+    horizontalFromGroundFloor('11', 300),
+    horizontalFromGroundFloor('12', 900),
+    horizontalFromGroundFloor('13', 1900),
+    horizontalFromGroundFloor('14', 2500),
+    patchCord('11'),
+    patchCord('12'),
+    patchCord('13'),
+    patchCord('14'),
+  ],
+  evaluate: (elements, cables, audit) => {
+    const byId = new Map(elements.map((e) => [e.id, e]));
+    const floorOf = (e: CanvasElement) => e.floor ?? 0;
+    const hasIdfUpstairs = elements.some((e) => e.type === 'rack_idf' && floorOf(e) === 1);
+    // Troncal: fibra MDF ↔ IDF de la Planta 1 que sube por un patinillo
+    const backboneIdfIds = new Set(
+      cables
+        .filter((c) => c.category === 'OM3_OM4' && c.viaRiserId && byId.get(c.viaRiserId)?.type === 'riser')
+        .map((c) => [byId.get(c.fromId), byId.get(c.toId)])
+        .filter(
+          ([a, b]) =>
+            a &&
+            b &&
+            ((a.type === 'rack_mdf' && b.type === 'rack_idf') ||
+              (a.type === 'rack_idf' && b.type === 'rack_mdf'))
+        )
+        .map(([a, b]) => (a!.type === 'rack_idf' ? a! : b!))
+        .filter((idf) => floorOf(idf) === 1)
+        .map((idf) => idf.id)
+    );
+    const hasBackbone = backboneIdfIds.size > 0;
+    const upstairsPcs = elements.filter((e) => e.type === 'workstation' && floorOf(e) === 1);
+    const upstairsWired =
+      upstairsPcs.length >= 4 &&
+      upstairsPcs.every((pc) =>
+        reachesRack(pc.id, elements, cables, (rack) => backboneIdfIds.has(rack.id))
+      );
+    const noHorizontalBetweenFloors = !audit.issues.some(
+      (i) => i.ruleCode === 'TIA-568-HORIZ-PLANTA'
+    );
+    const clean = audit.errorCount === 0 && audit.warningCount === 0;
+    const passed = hasIdfUpstairs && hasBackbone && upstairsWired && noHorizontalBetweenFloors && clean;
+    return {
+      passed,
+      flag: passed ? 'CTF{UN_TR_P0R_PL4NT4}' : null,
+      checklist: [
+        { label: 'Rack IDF en la Planta 1', ok: hasIdfUpstairs },
+        { label: 'Troncal MDF ↔ IDF en fibra por el patinillo', ok: hasBackbone },
+        { label: 'Los 4 puestos de la Planta 1 llegan a su IDF', ok: upstairsWired },
+        { label: 'Ningún cable horizontal cambia de planta', ok: noHorizontalBetweenFloors },
+        { label: '0 fallos ni advertencias TIA-568', ok: clean },
+      ],
+    };
+  },
+};
+
+SCENARIOS.push(TWO_FLOORS_SCENARIO);
 
 export function getScenarioById(id: ScenarioId): ScenarioDefinition {
   return SCENARIOS.find((s) => s.id === id) ?? SCENARIOS[0];

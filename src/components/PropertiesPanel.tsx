@@ -15,6 +15,10 @@ import {
   CableCategory,
   CableLink,
   CanvasElement,
+  DEFAULT_FLOOR_HEIGHT_M,
+  elementFloor,
+  floorLabel,
+  floorShortLabel,
   getPaletteDef,
   metersToPx,
   pxToMeters,
@@ -24,14 +28,99 @@ import {
 import {
   computePolylineMetrics,
   evaluateCableTia568,
-  getCablePolylinePoints,
+  withoutHints,
+  getCableRoute,
+  riserOf,
 } from '../utils/pathing';
 import { PaletteSymbolThumb } from './CadSymbols';
+import { buildTia606Plan, PANEL_PORTS, portUsage } from '../utils/labels606';
+import {
+  CABLE_DIAMETER_MM,
+  cablesThatFit,
+  computeTrayFill,
+  FILL_MAX_PCT,
+  FILL_WARNING_PCT,
+  TRAY_SIZES,
+  TrayFillResult,
+  traySizeOf,
+} from '../utils/trayFill';
+
+/** Sección de la canaleta y su llenado en el tramo más cargado. */
+const TrayFillCard: React.FC<{
+  idPrefix: string;
+  sizeId?: string;
+  fill?: TrayFillResult;
+  onChangeSize: (id: string) => void;
+  hideHints?: boolean;
+}> = ({ idPrefix, sizeId, fill, onChangeSize, hideHints = false }) => {
+  const size = traySizeOf(sizeId);
+  const pct = fill?.fillPct ?? 0;
+  const color =
+    fill?.status === 'error'
+      ? 'bg-red-500'
+      : fill?.status === 'warning'
+      ? 'bg-amber-400'
+      : 'bg-emerald-500';
+  const text =
+    fill?.status === 'error'
+      ? 'text-red-400'
+      : fill?.status === 'warning'
+      ? 'text-amber-300'
+      : 'text-emerald-400';
+  return (
+    <div className="bg-slate-950 border border-slate-800 rounded-md p-3 space-y-2">
+      <div>
+        <label htmlFor={`${idPrefix}-size`} className="block text-[11px] text-slate-400 mb-1">
+          Sección
+        </label>
+        <select
+          id={`${idPrefix}-size`}
+          value={size.id}
+          onChange={(e) => onChangeSize(e.target.value)}
+          className="w-full bg-slate-900 border border-slate-800 rounded px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-sky-500 cursor-pointer"
+        >
+          {TRAY_SIZES.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.label} · caben {cablesThatFit(t, 'Cat6')} Cat6
+            </option>
+          ))}
+        </select>
+      </div>
+      {hideHints ? (
+        <p className="text-[11px] text-violet-300 leading-relaxed">
+          Modo examen: el llenado se calcula al comprobar el reto. Hazlo tú con la sección de cada cable
+          (Cat6 ≈ {CABLE_DIAMETER_MM.Cat6} mm, Cat6a ≈ {CABLE_DIAMETER_MM.Cat6a} mm) y el límite de la norma.
+        </p>
+      ) : (
+      <>
+      <div className="flex items-center justify-between text-xs">
+        <span className="text-slate-400">Llenado (tramo más cargado)</span>
+        <span className={`font-mono tabular-nums font-semibold ${text}`}>
+          {pct.toFixed(1)} %
+        </span>
+      </div>
+      <div className="relative h-2 bg-slate-800 rounded-full overflow-hidden" aria-hidden="true">
+        <div className={`h-full ${color}`} style={{ width: `${Math.min(100, pct)}%` }} />
+        <div className="absolute inset-y-0 bg-slate-300/70 w-px" style={{ left: `${FILL_WARNING_PCT}%` }} />
+        <div className="absolute inset-y-0 bg-red-300/80 w-px" style={{ left: `${FILL_MAX_PCT}%` }} />
+      </div>
+      <p className="text-[11px] text-slate-400 leading-relaxed">
+        {fill?.cableIds.length ?? 0} cable(s) en el punto más cargado ·{' '}
+        {fill?.areaMm2.toFixed(0) ?? 0} de {size.widthMm * size.heightMm} mm². Límite: {FILL_WARNING_PCT} %
+        al instalar, {FILL_MAX_PCT} % como máximo. Diámetros típicos: Cat6 {CABLE_DIAMETER_MM.Cat6} mm,
+        Cat6a {CABLE_DIAMETER_MM.Cat6a} mm.
+      </p>
+      </>
+      )}
+    </div>
+  );
+};
 
 interface PropertiesPanelProps {
   elements: CanvasElement[];
   trayPaths: TrayPath[];
   cables: CableLink[];
+  floorCount: number;
   selectedElement: CanvasElement | null;
   selectedTray: TrayPath | null;
   selectedCable: CableLink | null;
@@ -42,15 +131,21 @@ interface PropertiesPanelProps {
   onDeleteTray: (id: string) => void;
   onUpdateCable: (id: string, patch: Partial<CableLink>) => void;
   onDeleteCable: (id: string) => void;
+  onRouteCableViaTrays: (
+    id: string
+  ) => { beforeM: number; afterM: number; changed: boolean } | null;
   onRunAudit: () => void;
   onOpenBom: () => void;
   bomTotalEur: number;
+  /** Modo examen: sin estados de fallo ni incidencias hasta comprobar el reto. */
+  hideHints?: boolean;
 }
 
 export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   elements,
   trayPaths,
   cables,
+  floorCount,
   selectedElement,
   selectedTray,
   selectedCable,
@@ -61,9 +156,11 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   onDeleteTray,
   onUpdateCable,
   onDeleteCable,
+  onRouteCableViaTrays,
   onRunAudit,
   onOpenBom,
   bomTotalEur,
+  hideHints = false,
 }) => {
   const rackCount = elements.filter(
     (e) => e.type === 'rack_mdf' || e.type === 'rack_idf'
@@ -75,6 +172,14 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
 
   const elementMap = new Map<string, CanvasElement>();
   elements.forEach((e) => elementMap.set(e.id, e));
+  const [routeMsg, setRouteMsg] = React.useState<{ cableId: string; text: string; ok: boolean } | null>(
+    null
+  );
+  const tia606 = React.useMemo(() => buildTia606Plan(elements, cables), [cables, elements]);
+  const trayFill = React.useMemo(
+    () => computeTrayFill(elements, trayPaths, cables),
+    [cables, elements, trayPaths]
+  );
 
   let totalCableMeters = 0;
   let errorLinks = 0;
@@ -83,7 +188,7 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
     const from = elementMap.get(cab.fromId);
     const to = elementMap.get(cab.toId);
     if (!from || !to) return;
-    const evalRes = evaluateCableTia568(cab, from, to);
+    const evalRes = evaluateCableTia568(cab, from, to, riserOf(cab, elementMap));
     totalCableMeters += evalRes.permanentLinkM;
     if (evalRes.status === 'error') errorLinks += 1;
     else if (evalRes.status === 'warning') warningLinks += 1;
@@ -95,9 +200,12 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
 
   const selectedDef = selectedElement ? getPaletteDef(selectedElement.type) : null;
 
+  const isRiserSelected = selectedElement?.type === 'riser';
   const connectedCables = selectedElement
-    ? cables.filter(
-        (c) => c.fromId === selectedElement.id || c.toId === selectedElement.id
+    ? cables.filter((c) =>
+        isRiserSelected
+          ? c.viaRiserId === selectedElement.id
+          : c.fromId === selectedElement.id || c.toId === selectedElement.id
       )
     : [];
 
@@ -234,6 +342,59 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                 </div>
               </div>
 
+              {isRiserSelected ? (
+                <div>
+                  <label
+                    htmlFor="prop-floor-height"
+                    className="block text-[11px] text-slate-400 mb-1"
+                  >
+                    Altura entre plantas (m) · se ve en las {floorCount} plantas
+                  </label>
+                  <input
+                    id="prop-floor-height"
+                    type="number"
+                    min="2.5"
+                    max="8"
+                    step="0.1"
+                    value={selectedElement.floorHeightM ?? DEFAULT_FLOOR_HEIGHT_M}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (!Number.isNaN(val) && val >= 2 && val <= 10) {
+                        onUpdateElement(selectedElement.id, { floorHeightM: val });
+                      }
+                    }}
+                    className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100 focus:outline-none focus:border-sky-500"
+                  />
+                </div>
+              ) : (
+                floorCount > 1 && (
+                  <div>
+                    <label
+                      htmlFor="prop-floor"
+                      className="block text-[11px] text-slate-400 mb-1"
+                    >
+                      Planta
+                    </label>
+                    <select
+                      id="prop-floor"
+                      value={elementFloor(selectedElement)}
+                      onChange={(e) =>
+                        onUpdateElement(selectedElement.id, {
+                          floor: Number(e.target.value),
+                        })
+                      }
+                      className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                    >
+                      {Array.from({ length: floorCount }, (_, f) => (
+                        <option key={f} value={f}>
+                          {floorShortLabel(f)} · {floorLabel(f)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )
+              )}
+
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-slate-400">Orientación</span>
@@ -284,6 +445,16 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                   </div>
                 )}
 
+                {selectedElement.type === 'tray' && (
+                  <TrayFillCard
+                    idPrefix="prop-tray"
+                    sizeId={selectedElement.traySize}
+                    fill={trayFill.get(selectedElement.id)}
+                    onChangeSize={(id) => onUpdateElement(selectedElement.id, { traySize: id })}
+                    hideHints={hideHints}
+                  />
+                )}
+
                 <div className="flex items-center justify-between text-xs pt-1">
                   <span className="text-slate-400">Dimensiones físicas</span>
                   <span className="font-mono tabular-nums text-slate-200">
@@ -292,56 +463,134 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                   </span>
                 </div>
 
-                {selectedElement.ports !== undefined && (
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Capacidad de puertos</span>
-                      <span className="font-mono tabular-nums text-slate-200">
-                        {selectedElement.ports} RJ45
-                        {selectedElement.rackUnits
-                          ? ` · ${selectedElement.rackUnits}U`
-                          : ''}
-                      </span>
-                    </div>
-                    {(selectedElement.type === 'rack_mdf' ||
-                      selectedElement.type === 'rack_idf') && (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-slate-400">Ocupación actual</span>
-                          <span className="font-mono tabular-nums text-sky-400">
-                            {connectedCables.length} / {selectedElement.ports} puertos (
-                            {Math.min(
-                              100,
-                              Math.round(
-                                (connectedCables.length / selectedElement.ports) * 100
-                              )
-                            )}
-                            %)
+                {selectedElement.ports !== undefined && (() => {
+                  const usage = portUsage(selectedElement, cables, elementMap);
+                  const options =
+                    selectedElement.type === 'outlet'
+                      ? [1, 2, 4]
+                      : selectedElement.type === 'consolidation_point'
+                      ? [6, 12, 24]
+                      : selectedElement.type === 'workstation'
+                      ? null
+                      : [24, 48, 72, 96, 144];
+                  const pct = usage ? Math.round((usage.used / usage.capacity) * 100) : 0;
+                  const over = !hideHints && usage ? usage.used > usage.capacity : false;
+                  return (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <label htmlFor="prop-ports" className="text-slate-400">
+                          Capacidad de puertos
+                        </label>
+                        {options ? (
+                          <select
+                            id="prop-ports"
+                            value={selectedElement.ports}
+                            onChange={(e) =>
+                              onUpdateElement(selectedElement.id, { ports: Number(e.target.value) })
+                            }
+                            className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500 cursor-pointer"
+                          >
+                            {[...new Set([...options, selectedElement.ports])]
+                              .sort((a, b) => a - b)
+                              .map((n) => (
+                                <option key={n} value={n}>
+                                  {n} RJ45
+                                  {(selectedElement.type === 'rack_mdf' ||
+                                    selectedElement.type === 'rack_idf') &&
+                                  n % PANEL_PORTS === 0
+                                    ? ` · ${n / PANEL_PORTS} panel(es)`
+                                    : ''}
+                                </option>
+                              ))}
+                          </select>
+                        ) : (
+                          <span className="font-mono tabular-nums text-slate-200">
+                            {selectedElement.ports} RJ45
                           </span>
-                        </div>
-                        <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-sky-500 transition-all"
-                            style={{
-                              width: `${Math.min(
-                                100,
-                                Math.round(
-                                  (connectedCables.length / selectedElement.ports) * 100
-                                )
-                              )}%`,
-                            }}
-                          />
-                        </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                )}
+                      {selectedElement.rackUnits ? (
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400">Altura del armario</span>
+                          <span className="font-mono text-slate-300">{selectedElement.rackUnits}U</span>
+                        </div>
+                      ) : null}
+                      {usage && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400">Ocupación actual</span>
+                            <span
+                              className={`font-mono tabular-nums ${
+                                over ? 'text-red-400 font-semibold' : 'text-sky-400'
+                              }`}
+                            >
+                              {usage.used} / {usage.capacity} puertos ({pct}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${over ? 'bg-red-500' : 'bg-sky-500'}`}
+                              style={{ width: `${Math.min(100, pct)}%` }}
+                            />
+                          </div>
+                          {over && (
+                            <p className="text-[11px] text-red-300 leading-relaxed">
+                              Faltan {usage.used - usage.capacity} puerto(s): cuenta los{' '}
+                              {usage.basis}.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {(() => {
+                  const space = tia606.spaceId.get(selectedElement.id);
+                  const labels = tia606.elementLabels.get(selectedElement.id) ?? [];
+                  const ports = tia606.rackPorts.get(selectedElement.id) ?? [];
+                  if (!space && labels.length === 0) return null;
+                  return (
+                    <div className="bg-slate-950 border border-slate-800 rounded-md p-3 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-400">
+                          {space ? 'Identificador TIA-606' : 'Etiqueta TIA-606'}
+                        </span>
+                        <span className="font-mono font-semibold text-violet-300">
+                          {space ?? labels.join(' · ')}
+                        </span>
+                      </div>
+                      {space && ports.length > 0 && (
+                        <div className="max-h-40 overflow-y-auto border-t border-slate-800 pt-1.5 space-y-0.5">
+                          {ports.map((p) => (
+                            <div
+                              key={p.cableId}
+                              className="flex items-center justify-between text-[11px] font-mono tabular-nums"
+                            >
+                              <span className="text-violet-300">{p.label}</span>
+                              <span className="text-slate-300">
+                                → {elementMap.get(p.otherId)?.code ?? '?'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        {space
+                          ? `Planta ${elementFloor(selectedElement)} + letra del armario. Cada puerto: armario-panel+puerto (paneles de ${PANEL_PORTS}).`
+                          : 'Misma etiqueta que el puerto del patch panel, en los dos extremos del cable.'}
+                      </p>
+                    </div>
+                  );
+                })()}
               </div>
 
               {connectedCables.length > 0 && (
                 <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
                   <div className="text-xs font-medium text-slate-300">
-                    Enlaces conectados ({connectedCables.length})
+                    {isRiserSelected
+                      ? `Cables que pasan por el patinillo (${connectedCables.length})`
+                      : `Enlaces conectados (${connectedCables.length})`}
                   </div>
                   <ul className="space-y-1">
                     {connectedCables.map((cab) => {
@@ -351,7 +600,8 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                       const from = elementMap.get(cab.fromId);
                       const to = elementMap.get(cab.toId);
                       if (!other || !from || !to) return null;
-                      const evalRes = evaluateCableTia568(cab, from, to);
+                      const rawEval = evaluateCableTia568(cab, from, to, riserOf(cab, elementMap));
+                      const evalRes = hideHints ? withoutHints(rawEval) : rawEval;
                       const spec = CABLE_SPECS[cab.category] ?? CABLE_SPECS.Cat6;
                       return (
                         <li
@@ -366,7 +616,10 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                                   evalRes.status === 'error' ? '#EF4444' : spec.stroke,
                               }}
                             />
-                            {other.code} · {spec.shortLabel}
+                            {isRiserSelected
+                              ? `${from.code} → ${to.code}`
+                              : other.code}{' '}
+                            · {spec.shortLabel}
                           </span>
                           <span
                             className={`font-mono tabular-nums shrink-0 ${
@@ -480,14 +733,9 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-400">Cables enrutados</span>
+                        <span className="text-slate-400">Cables que la recorren</span>
                         <span className="font-mono tabular-nums text-emerald-400">
-                          {
-                            cables.filter((c) =>
-                              c.snappedToTrayIds?.includes(selectedTray.id)
-                            ).length
-                          }{' '}
-                          enlace(s)
+                          {trayFill.get(selectedTray.id)?.allCableIds.length ?? 0} enlace(s)
                         </span>
                       </div>
                       <div className="border-t border-slate-800 pt-2 space-y-1">
@@ -505,6 +753,14 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                         ))}
                       </div>
                     </div>
+
+                    <TrayFillCard
+                      idPrefix="tray"
+                      sizeId={selectedTray.traySize}
+                      fill={trayFill.get(selectedTray.id)}
+                      onChangeSize={(id) => onUpdateTray(selectedTray.id, { traySize: id })}
+                      hideHints={hideHints}
+                    />
 
                     <button
                       type="button"
@@ -524,9 +780,35 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                 const from = elementMap.get(selectedCable.fromId);
                 const to = elementMap.get(selectedCable.toId);
                 if (!from || !to) return null;
-                const polyPoints = getCablePolylinePoints(selectedCable, from, to);
-                const metrics = computePolylineMetrics(polyPoints);
-                const evalRes = evaluateCableTia568(selectedCable, from, to);
+                const cableRiser = riserOf(selectedCable, elementMap);
+                const route = getCableRoute(selectedCable, from, to, cableRiser);
+                const segRows: { label: string; m: number }[] = [];
+                computePolylineMetrics(route.fromFloorPoints).segments.forEach((seg) =>
+                  segRows.push({
+                    label: route.crossesFloors
+                      ? `${floorShortLabel(route.fromFloor)} · Seg. ${segRows.length + 1}`
+                      : `Seg. ${segRows.length + 1}`,
+                    m: seg.lengthM,
+                  })
+                );
+                if (route.crossesFloors) {
+                  segRows.push({
+                    label: `Vertical${route.riser ? ` por ${route.riser.code}` : ''} (${floorShortLabel(
+                      route.fromFloor
+                    )}→${floorShortLabel(route.toFloor)})`,
+                    m: route.verticalM,
+                  });
+                  if (route.toFloorPoints) {
+                    computePolylineMetrics(route.toFloorPoints).segments.forEach((seg) =>
+                      segRows.push({
+                        label: `${floorShortLabel(route.toFloor)} · Seg. ${segRows.length + 1}`,
+                        m: seg.lengthM,
+                      })
+                    );
+                  }
+                }
+                const rawEval = evaluateCableTia568(selectedCable, from, to, cableRiser);
+                const evalRes = hideHints ? withoutHints(rawEval) : rawEval;
                 const spec = CABLE_SPECS[selectedCable.category] ?? CABLE_SPECS.Cat6;
                 const channelPct = Math.min(100, Math.round((evalRes.channelM / 100) * 100));
 
@@ -549,6 +831,59 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                       <div className="text-xs text-slate-400">
                         {from.name} hacia {to.name}
                       </div>
+                      {tia606.cableLabel.get(selectedCable.id) && (
+                        <div className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] bg-violet-950/50 border border-violet-800/60 rounded px-2 py-0.5">
+                          <span className="text-violet-300/80">Etiqueta TIA-606</span>
+                          <span className="font-mono font-semibold text-violet-200">
+                            {tia606.cableLabel.get(selectedCable.id)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = onRouteCableViaTrays(selectedCable.id);
+                          setRouteMsg(
+                            res
+                              ? {
+                                  cableId: selectedCable.id,
+                                  ok: true,
+                                  text: !res.changed
+                                    ? `Ya iba por canaleta por el camino más corto: ${res.afterM.toFixed(2)} m.`
+                                    : Math.abs(res.afterM - res.beforeM) < 0.01
+                                    ? `Ahora va por la canaleta, con la misma longitud: ${res.afterM.toFixed(2)} m.`
+                                    : `Nuevo recorrido: ${res.afterM.toFixed(2)} m (antes ${res.beforeM.toFixed(2)} m).`,
+                                }
+                              : {
+                                  cableId: selectedCable.id,
+                                  ok: false,
+                                  text: 'No hay canaletas en la planta del cable: dibuja una con Canaleta 90°.',
+                                }
+                          );
+                        }}
+                        className="w-full px-3 py-1.5 text-xs font-medium text-sky-100 bg-sky-900/60 hover:bg-sky-800/70 border border-sky-800 rounded flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        title="Rehace los puntos de paso por el camino más corto a través de las canaletas"
+                      >
+                        <Route className="w-3.5 h-3.5" />
+                        <span>Trazar por canaleta</span>
+                      </button>
+                      {routeMsg?.cableId === selectedCable.id && (
+                        <p
+                          className={`text-[11px] leading-relaxed ${
+                            routeMsg.ok ? 'text-sky-300' : 'text-amber-300'
+                          }`}
+                          role="status"
+                        >
+                          {routeMsg.text}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        También puedes arrastrar los puntos de paso del cable en el plano (doble clic
+                        en uno para quitarlo).
+                      </p>
                     </div>
 
                     {/* Media & Target Speed Selectors */}
@@ -680,7 +1015,9 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                           </span>
                           <span
                             className={`font-mono tabular-nums font-semibold ${
-                              evalRes.isChannelViolation
+                              hideHints
+                                ? 'text-slate-100'
+                                : evalRes.isChannelViolation
                                 ? 'text-red-400'
                                 : evalRes.status === 'warning'
                                 ? 'text-amber-400'
@@ -695,7 +1032,9 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                           <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
                             <div
                               className={`h-full transition-all ${
-                                evalRes.isChannelViolation || evalRes.isPermanentLinkViolation
+                                hideHints
+                                  ? 'bg-slate-400'
+                                  : evalRes.isChannelViolation || evalRes.isPermanentLinkViolation
                                   ? 'bg-red-500'
                                   : evalRes.status === 'warning'
                                   ? 'bg-amber-500'
@@ -719,22 +1058,27 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
 
                       <div className="border-t border-slate-800 pt-2 space-y-1">
                         <div className="text-[11px] text-slate-400">
-                          Segmentos trazados ({metrics.segments.length})
+                          Segmentos trazados ({segRows.length})
                         </div>
-                        {metrics.segments.map((seg, i) => (
+                        {segRows.map((row, i) => (
                           <div
                             key={i}
                             className="flex items-center justify-between text-xs font-mono tabular-nums"
                           >
-                            <span className="text-slate-400">Seg. {i + 1}</span>
-                            <span className="text-slate-200">{seg.lengthM.toFixed(2)} m</span>
+                            <span className="text-slate-400">{row.label}</span>
+                            <span className="text-slate-200">{row.m.toFixed(2)} m</span>
                           </div>
                         ))}
                       </div>
                     </div>
 
                     {/* Educational TIA-568 Alerts & Tooltips */}
-                    {evalRes.issues.length > 0 ? (
+                    {hideHints ? (
+                      <div className="bg-violet-950/30 border border-violet-800/60 rounded-md p-2.5 text-[11px] text-violet-200 leading-relaxed">
+                        Modo examen: decide tú si el enlace cumple TIA-568 con estas medidas. Las incidencias
+                        se ven al pulsar «Comprobar reto».
+                      </div>
+                    ) : evalRes.issues.length > 0 ? (
                       <div className="space-y-2">
                         {evalRes.issues.map((issue) => (
                           <div
@@ -880,7 +1224,9 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               <ClipboardCheck className="w-3.5 h-3.5 text-sky-400" />
               <span>Auditoría TIA-568</span>
             </span>
-            {errorLinks > 0 ? (
+            {hideHints ? (
+              <span className="text-violet-300 font-medium">Oculta (modo examen)</span>
+            ) : errorLinks > 0 ? (
               <span className="text-red-400 font-medium flex items-center gap-1">
                 <AlertOctagon className="w-3.5 h-3.5 shrink-0" />
                 <span>{errorLinks} fallo(s)</span>

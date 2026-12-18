@@ -202,6 +202,65 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
                     deben superar los 10 m en instalaciones estándar.
                   </p>
                 </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-md p-3.5 space-y-1.5 md:col-span-2">
+                  <div className="font-semibold text-slate-100">
+                    Edificios de varias plantas (TIA-569)
+                  </div>
+                  <p className="text-slate-300 leading-relaxed">
+                    Cada planta con puestos necesita su propio cuarto de telecomunicaciones (un
+                    Rack IDF o el MDF). El cableado horizontal termina en el armario de su planta
+                    y no cambia de planta: entre plantas solo sube el troncal (backbone) que une
+                    los armarios, normalmente en fibra, por el patinillo. Para trazarlo en NetCAD,
+                    empieza el cable en un armario, haz clic en el patinillo, cambia de planta con
+                    el selector de abajo a la derecha y termina en el otro armario. Su longitud
+                    suma el tramo de cada planta más la altura entre plantas.
+                  </p>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-md p-3.5 space-y-1.5 md:col-span-2">
+                  <div className="font-semibold text-slate-100">
+                    Dónde colocar el armario: mapa de distancias
+                  </div>
+                  <p className="text-slate-300 leading-relaxed">
+                    El botón «Distancias» de la barra colorea la planta según los metros de cable
+                    que harían falta desde el armario más cercano, siguiendo las canaletas. Verde:
+                    hasta 55 m, válido para Cat6 a 10 Gbps. Ámbar: hasta 90 m, el límite del enlace
+                    permanente. Rojo: fuera de norma, hace falta otro armario (IDF) más cerca. Pasa
+                    el cursor por un punto para ver su distancia exacta y mueve el armario para
+                    comparar ubicaciones antes de cablear.
+                  </p>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-md p-3.5 space-y-1.5">
+                  <div className="font-semibold text-slate-100">Llenado de canaletas (TIA-569)</div>
+                  <p className="text-slate-300 leading-relaxed">
+                    Una canaleta no se llena hasta arriba: al instalar no se pasa del 40 % de su
+                    sección, para poder ampliar y para que los cables no se aplasten. Por encima
+                    del 50 % es un error. Elige la sección de cada canaleta en el panel de la
+                    derecha; NetCAD suma la sección de los cables (Cat6 ≈ 6,2 mm de diámetro,
+                    Cat6a ≈ 7,6 mm) en el tramo más cargado.
+                  </p>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-md p-3.5 space-y-1.5">
+                  <div className="font-semibold text-slate-100">Etiquetado TIA-606</div>
+                  <p className="text-slate-300 leading-relaxed">
+                    Cada armario tiene un identificador (planta + letra: «0A»). Cada enlace
+                    horizontal se etiqueta con su armario, panel y puerto («0A-A01»: armario 0A,
+                    panel A, puerto 01) y lleva la misma etiqueta en los dos extremos. Los troncales
+                    entre armarios se nombran con los dos armarios («0A/1A-01»). El botón «TIA-606»
+                    las muestra sobre el plano.
+                  </p>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-md p-3.5 space-y-1.5 md:col-span-2">
+                  <div className="font-semibold text-slate-100">Ajustar el plano y entregar</div>
+                  <p className="text-slate-300 leading-relaxed">
+                    «Fondo» carga el plano real del edificio; con «Calibrar escala» marcas dos
+                    puntos de una cota conocida y escribes los metros que hay entre ellos. Con una
+                    canaleta o un cable seleccionados puedes arrastrar sus vértices (doble clic en
+                    un punto de paso lo quita), y «Trazar por canaleta» busca el recorrido más
+                    corto por las bandejas. «Informe» abre la memoria técnica para imprimir o
+                    guardar como PDF. En los retos, «Sin pistas» activa el modo examen: no se
+                    marca ningún fallo hasta pulsar «Comprobar reto».
+                  </p>
+                </div>
               </div>
             </div>
           )}

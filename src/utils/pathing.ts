@@ -2,11 +2,16 @@ import {
   CABLE_SPECS,
   CableLink,
   CanvasElement,
+  DEFAULT_FLOOR_HEIGHT_M,
+  elementFloor,
+  floorLabel,
   PIXELS_PER_METER,
   Point,
   TargetSpeed,
   TrayPath,
 } from '../types/cabling';
+import { cablesThatFit, computeTrayFill, FILL_MAX_PCT, FILL_WARNING_PCT } from './trayFill';
+import { portUsage } from './labels606';
 
 export interface PolylineSegment {
   a: Point;
@@ -177,6 +182,103 @@ export function getCablePolylinePoints(
   return ensureOrthogonalPoints(raw);
 }
 
+export interface CableRoute {
+  fromFloor: number;
+  toFloor: number;
+  /** El cable cambia de planta. */
+  crossesFloors: boolean;
+  /** Patinillo por el que sube (null si no cambia de planta o si falta). */
+  riser: CanvasElement | null;
+  /** Cambia de planta pero no pasa por un patinillo existente. */
+  missingRiser: boolean;
+  /** Tramo en la planta de origen (o el cable entero si no cambia de planta). */
+  fromFloorPoints: Point[];
+  /** Tramo en la planta de destino (null si no cambia de planta). */
+  toFloorPoints: Point[] | null;
+  horizontalM: number;
+  verticalM: number;
+  totalM: number;
+}
+
+/**
+ * Ruta completa de un cable. Si une dos plantas sube por su patinillo: tramo en la planta de
+ * origen hasta el patinillo + altura entre plantas × plantas atravesadas + tramo en la planta
+ * de destino desde el patinillo.
+ */
+export function getCableRoute(
+  cable: CableLink,
+  from: CanvasElement,
+  to: CanvasElement,
+  riser?: CanvasElement | null
+): CableRoute {
+  const fromFloor = elementFloor(from);
+  const toFloor = elementFloor(to);
+  const crossesFloors = fromFloor !== toFloor;
+  const validRiser = riser && riser.type === 'riser' ? riser : null;
+
+  if (crossesFloors && validRiser) {
+    const lower = ensureOrthogonalPoints([
+      { x: from.x, y: from.y },
+      ...(cable.waypoints ?? []),
+      { x: validRiser.x, y: validRiser.y },
+    ]);
+    const upper = ensureOrthogonalPoints([
+      { x: validRiser.x, y: validRiser.y },
+      ...(cable.waypointsAfter ?? []),
+      { x: to.x, y: to.y },
+    ]);
+    const horizontalM = computePolylineMetrics(lower).totalM + computePolylineMetrics(upper).totalM;
+    const verticalM =
+      Math.abs(toFloor - fromFloor) * (validRiser.floorHeightM ?? DEFAULT_FLOOR_HEIGHT_M);
+    return {
+      fromFloor,
+      toFloor,
+      crossesFloors,
+      riser: validRiser,
+      missingRiser: false,
+      fromFloorPoints: lower,
+      toFloorPoints: upper,
+      horizontalM: Number(horizontalM.toFixed(2)),
+      verticalM: Number(verticalM.toFixed(2)),
+      totalM: Number((horizontalM + verticalM).toFixed(2)),
+    };
+  }
+
+  const pts = getCablePolylinePoints(cable, from, to);
+  const horizontalM = computePolylineMetrics(pts).totalM;
+  const verticalM = crossesFloors
+    ? Math.abs(toFloor - fromFloor) * DEFAULT_FLOOR_HEIGHT_M
+    : 0;
+  return {
+    fromFloor,
+    toFloor,
+    crossesFloors,
+    riser: null,
+    missingRiser: crossesFloors,
+    fromFloorPoints: pts,
+    toFloorPoints: null,
+    horizontalM,
+    verticalM,
+    totalM: Number((horizontalM + verticalM).toFixed(2)),
+  };
+}
+
+/** Puntos del cable que se dibujan en una planta concreta (null si no pasa por ella). */
+export function getCableFloorPoints(route: CableRoute, floor: number): Point[] | null {
+  if (!route.crossesFloors) return route.fromFloor === floor ? route.fromFloorPoints : null;
+  if (floor === route.fromFloor) return route.fromFloorPoints;
+  if (floor === route.toFloor) return route.toFloorPoints ?? route.fromFloorPoints;
+  return null;
+}
+
+/** Busca el patinillo de un cable en un mapa de elementos. */
+export function riserOf(
+  cable: CableLink,
+  elementMap: Map<string, CanvasElement>
+): CanvasElement | null {
+  return cable.viaRiserId ? elementMap.get(cable.viaRiserId) ?? null : null;
+}
+
 export function computePolylineMetrics(points: Point[]): {
   segments: PolylineSegment[];
   totalPx: number;
@@ -211,7 +313,7 @@ export type AuditSeverity = 'error' | 'warning';
 
 export interface AuditIssue {
   id: string;
-  targetType: 'cable' | 'element' | 'topology';
+  targetType: 'cable' | 'element' | 'tray' | 'topology';
   targetId?: string;
   targetLabel: string;
   severity: AuditSeverity;
@@ -236,13 +338,30 @@ export interface CableTia568Evaluation {
   issues: AuditIssue[];
 }
 
+/**
+ * Modo examen: la misma evaluación sin juicio (sin estado, avisos ni incidencias).
+ * Las longitudes se mantienen: medir es parte del trabajo del alumno.
+ */
+export function withoutHints(ev: CableTia568Evaluation): CableTia568Evaluation {
+  return {
+    ...ev,
+    isPermanentLinkViolation: false,
+    isChannelViolation: false,
+    status: 'ok',
+    primaryWarningText: null,
+    tooltipSummary: 'Modo examen: las incidencias se ven al comprobar el reto',
+    issues: [],
+  };
+}
+
 export function evaluateCableTia568(
   cable: CableLink,
   from: CanvasElement,
-  to: CanvasElement
+  to: CanvasElement,
+  riser?: CanvasElement | null
 ): CableTia568Evaluation {
-  const pts = getCablePolylinePoints(cable, from, to);
-  const { totalM: permanentLinkM } = computePolylineMetrics(pts);
+  const route = getCableRoute(cable, from, to, riser);
+  const permanentLinkM = route.totalM;
   const patchCordWaM = Math.max(0, cable.patchCordWaM ?? 3);
   const patchCordTrM = Math.max(0, cable.patchCordTrM ?? 2);
   const totalPatchCordM = Number((patchCordWaM + patchCordTrM).toFixed(2));
@@ -253,6 +372,43 @@ export function evaluateCableTia568(
   const spec = CABLE_SPECS[cable.category] ?? CABLE_SPECS.Cat6;
   const label = `${from.code} → ${to.code}`;
   const issues: AuditIssue[] = [];
+  const isRackEl = (e: CanvasElement) => e.type === 'rack_mdf' || e.type === 'rack_idf';
+
+  // Cables entre plantas: tienen que subir por un patinillo y solo puede subir el troncal
+  if (route.crossesFloors) {
+    if (route.missingRiser) {
+      issues.push({
+        id: `${cable.id}-riser`,
+        targetType: 'cable',
+        targetId: cable.id,
+        targetLabel: label,
+        severity: 'error',
+        ruleCode: 'TIA-569-RISER',
+        title: 'Cable entre plantas sin patinillo',
+        description: `El cable une ${floorLabel(route.fromFloor)} y ${floorLabel(
+          route.toFloor
+        )} sin pasar por un patinillo (canalización vertical). Los cables no pueden atravesar el forjado por cualquier sitio.`,
+        recommendation:
+          'Borra el cable y vuelve a trazarlo: haz clic en el patinillo, cambia de planta y termina en el destino.',
+      });
+    }
+    if (!isRackEl(from) || !isRackEl(to)) {
+      issues.push({
+        id: `${cable.id}-horiz-floor`,
+        targetType: 'cable',
+        targetId: cable.id,
+        targetLabel: label,
+        severity: 'error',
+        ruleCode: 'TIA-568-HORIZ-PLANTA',
+        title: 'Cableado horizontal entre plantas',
+        description: `${label} va de ${floorLabel(route.fromFloor)} a ${floorLabel(
+          route.toFloor
+        )}. El cableado horizontal termina en un armario de la misma planta; entre plantas solo sube el troncal (backbone) que une armarios.`,
+        recommendation:
+          'Pon un Rack IDF en la planta de los puestos, conecta las tomas a ese IDF y une el IDF con el MDF mediante un troncal por el patinillo.',
+      });
+    }
+  }
 
   let isPermanentLinkViolation = false;
   let isChannelViolation = false;
@@ -439,7 +595,7 @@ export function runNetworkAudit(
     const to = elementMap.get(cable.toId);
     if (!from || !to) continue;
 
-    const evalRes = evaluateCableTia568(cable, from, to);
+    const evalRes = evaluateCableTia568(cable, from, to, riserOf(cable, elementMap));
     totalCableMeters += evalRes.permanentLinkM;
     if (evalRes.issues.length === 0) {
       compliantCables += 1;
@@ -454,7 +610,9 @@ export function runNetworkAudit(
   const permanentLengthOf = (c: CableLink): number => {
     const from = elementMap.get(c.fromId);
     const to = elementMap.get(c.toId);
-    return from && to ? evaluateCableTia568(c, from, to).permanentLinkM : 0;
+    return from && to
+      ? evaluateCableTia568(c, from, to, riserOf(c, elementMap)).permanentLinkM
+      : 0;
   };
   for (const cp of elements.filter((e) => e.type === 'consolidation_point')) {
     const copper = cables.filter(
@@ -528,6 +686,81 @@ export function runNetworkAudit(
         'El plano no contiene ningún Distribuidor Principal (MDF) o Intermedio (IDF) donde terminar el cableado horizontal.',
       recommendation:
         'Arrastra al menos un Rack MDF desde la paleta izquierda hacia el cuarto de equipos.',
+    });
+  }
+
+  // TIA-569: al menos un cuarto de telecomunicaciones (armario) en cada planta con puestos
+  if (racks.length > 0) {
+    const floorsWithRack = new Set(racks.map((r) => elementFloor(r)));
+    const servedTypes = new Set(['workstation', 'outlet', 'consolidation_point']);
+    const floorsWithUsers = new Map<number, number>();
+    for (const e of elements) {
+      if (!servedTypes.has(e.type)) continue;
+      const f = elementFloor(e);
+      floorsWithUsers.set(f, (floorsWithUsers.get(f) ?? 0) + 1);
+    }
+    for (const [f, count] of [...floorsWithUsers.entries()].sort((a, b) => a[0] - b[0])) {
+      if (floorsWithRack.has(f)) continue;
+      issues.push({
+        id: `topo-floor-tr-${f}`,
+        targetType: 'topology',
+        targetLabel: floorLabel(f),
+        severity: 'warning',
+        ruleCode: 'TIA-569-TR-PLANTA',
+        title: `${floorLabel(f)} sin armario de telecomunicaciones`,
+        description: `${floorLabel(f)} tiene ${count} ${
+          count === 1 ? 'elemento' : 'elementos'
+        } de área de trabajo (puestos, tomas o CP) pero ningún Rack MDF/IDF. TIA-569 pide al menos un cuarto de telecomunicaciones por planta.`,
+        recommendation:
+          'Coloca un Rack IDF en esa planta, cerca del patinillo y centrado respecto a sus puestos, y únelo al MDF con un troncal.',
+      });
+    }
+  }
+
+  // Capacidad: más cables que puertos en un armario, CP o toma
+  for (const el of elements) {
+    const usage = portUsage(el, cables, elementMap);
+    if (!usage || usage.used <= usage.capacity) continue;
+    const isRackEl = el.type === 'rack_mdf' || el.type === 'rack_idf';
+    issues.push({
+      id: `ports-${el.id}`,
+      targetType: 'element',
+      targetId: el.id,
+      targetLabel: `${el.code} (${el.name})`,
+      severity: 'error',
+      ruleCode: 'CAP-PUERTOS',
+      title: `${el.code}: ${usage.used} enlaces para ${usage.capacity} puertos`,
+      description: `${el.code} tiene ${usage.capacity} puertos RJ45 y le llegan ${usage.used} ${usage.basis}. Cada enlace necesita su propio puerto: los que sobran no se pueden terminar.`,
+      recommendation: isRackEl
+        ? 'Sube los puertos del armario (otro patch panel) en sus propiedades o reparte los puestos con un segundo armario.'
+        : el.type === 'outlet'
+        ? 'Usa una toma con más conectores o añade otra toma junto a los puestos.'
+        : 'Usa un CP con más puertos o reparte los puestos entre dos CP.',
+    });
+  }
+
+  // TIA-569: llenado de canaletas en su tramo más cargado
+  for (const fill of computeTrayFill(elements, trayPaths, cables).values()) {
+    if (fill.status === 'ok') continue;
+    const fits = cablesThatFit(fill.size, 'Cat6');
+    const n = fill.cableIds.length;
+    issues.push({
+      id: `tray-fill-${fill.trayId}`,
+      targetType: fill.isElement ? 'element' : 'tray',
+      targetId: fill.trayId,
+      targetLabel: `${fill.trayCode} · ${fill.size.label}`,
+      severity: fill.status === 'error' ? 'error' : 'warning',
+      ruleCode: fill.status === 'error' ? 'TIA-569-LLENADO-50' : 'TIA-569-LLENADO-40',
+      title:
+        fill.status === 'error'
+          ? `Canaleta saturada: ${fill.fillPct.toFixed(0)} % de llenado`
+          : `Canaleta sin margen: ${fill.fillPct.toFixed(0)} % de llenado`,
+      description: `En su tramo más cargado, ${fill.trayCode} lleva ${n} ${
+        n === 1 ? 'cable' : 'cables'
+      } (${fill.areaMm2.toFixed(0)} mm² de sección) en ${fill.size.widthMm}×${
+        fill.size.heightMm
+      } mm (${fill.size.widthMm * fill.size.heightMm} mm²). TIA-569: no pasar del ${FILL_WARNING_PCT} % en la instalación inicial, para dejar sitio a ampliaciones y no aplastar los cables, y nunca del ${FILL_MAX_PCT} %.`,
+      recommendation: `Elige una sección mayor en las propiedades de la canaleta (en esta caben ${fits} cables Cat6 al ${FILL_WARNING_PCT} %) o lleva parte de los cables por otra ruta.`,
     });
   }
 

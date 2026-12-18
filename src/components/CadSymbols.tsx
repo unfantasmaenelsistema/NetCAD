@@ -100,6 +100,16 @@ export const PaletteSymbolThumb: React.FC<PaletteThumbProps> = ({ type }) => {
         </svg>
       );
 
+    case 'riser':
+      return (
+        <svg viewBox="0 0 40 40" className="w-8 h-8 shrink-0" aria-hidden="true">
+          <rect x="7" y="7" width="26" height="26" rx="2" fill="#0F172A" stroke="#818CF8" strokeWidth="1.75" />
+          <line x1="7" y1="7" x2="33" y2="33" stroke="#818CF8" strokeWidth="1" strokeOpacity="0.45" />
+          <line x1="33" y1="7" x2="7" y2="33" stroke="#818CF8" strokeWidth="1" strokeOpacity="0.45" />
+          <path d="M20 11 L25 17 H22 V23 H25 L20 29 L15 23 H18 V17 H15 Z" fill="#A5B4FC" />
+        </svg>
+      );
+
     case 'tray':
       return (
         <svg viewBox="0 0 40 40" className="w-8 h-8 shrink-0" aria-hidden="true">
@@ -326,6 +336,28 @@ export const CanvasElementSymbol: React.FC<CanvasSymbolProps> = ({
             <line x1={-hw + 8} y1={-4} x2={hw - 8} y2={-4} stroke="#D97706" strokeWidth={1.2} />
             <line x1={-hw + 8} y1={4} x2={hw - 8} y2={4} stroke="#D97706" strokeWidth={1.2} />
             <circle cx={0} cy={0} r={3} fill="#B45309" />
+          </g>
+        );
+
+      case 'riser':
+        return (
+          <g>
+            <rect
+              x={-hw}
+              y={-hh}
+              width={width}
+              height={height}
+              rx={2}
+              fill="#EEF2FF"
+              stroke={strokeAccent ?? '#4F46E5'}
+              strokeWidth={isSelected ? 2.2 : 1.75}
+            />
+            <line x1={-hw} y1={-hh} x2={hw} y2={hh} stroke="#6366F1" strokeWidth={1} strokeOpacity={0.5} />
+            <line x1={hw} y1={-hh} x2={-hw} y2={hh} stroke="#6366F1" strokeWidth={1} strokeOpacity={0.5} />
+            <path
+              d={`M0 ${-hh + 6} L7 ${-hh + 14} H3 V${hh - 14} H7 L0 ${hh - 6} L-7 ${hh - 14} H-3 V${-hh + 14} H-7 Z`}
+              fill="#4F46E5"
+            />
           </g>
         );
 

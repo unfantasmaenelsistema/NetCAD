@@ -13,6 +13,7 @@ export type ElementType =
   | 'workstation'
   | 'outlet'
   | 'consolidation_point'
+  | 'riser'
   | 'tray'
   | 'wall';
 
@@ -26,7 +27,8 @@ export type ScenarioId =
   | 'demo'
   | 'easy_5pcs'
   | 'ctf_hidden_fault'
-  | 'ctf_campus_idf';
+  | 'ctf_campus_idf'
+  | 'ctf_two_floors';
 
 export interface Point {
   x: number;
@@ -120,6 +122,12 @@ export interface CanvasElement {
   ports?: number;
   rackUnits?: number;
   notes?: string;
+  /** Planta en la que está el elemento (0 = planta baja). El patinillo se ve en todas. */
+  floor?: number;
+  /** Solo patinillo: altura entre plantas en metros (por defecto 3,5 m). */
+  floorHeightM?: number;
+  /** Solo canaleta en bloque: sección (ver TRAY_SIZES en utils/trayFill). */
+  traySize?: string;
 }
 
 export interface TrayPath {
@@ -128,6 +136,10 @@ export interface TrayPath {
   name: string;
   points: Point[];
   widthPx: number;
+  /** Planta de la canaleta (0 = planta baja). */
+  floor?: number;
+  /** Sección (ver TRAY_SIZES en utils/trayFill). Por defecto 60×40 mm. */
+  traySize?: string;
 }
 
 export interface CableLink {
@@ -140,6 +152,10 @@ export interface CableLink {
   patchCordTrM?: number; // Latiguillo Cuarto Telecomunicaciones (m)
   waypoints: Point[];
   snappedToTrayIds?: string[];
+  /** Cable entre plantas: patinillo por el que sube. `waypoints` es el tramo en la planta
+   * de origen (origen → patinillo) y `waypointsAfter` el de la planta de destino. */
+  viaRiserId?: string;
+  waypointsAfter?: Point[];
 }
 
 export const CATEGORY_LABELS: Record<ElementCategory, string> = {
@@ -223,6 +239,19 @@ export const PALETTE_ITEMS: PaletteItemDef[] = [
       'Punto de interconexión en oficinas abiertas modulares. Debe situarse al menos a 15 m del cuarto de telecomunicaciones (TR).',
   },
   {
+    type: 'riser',
+    category: 'distribution',
+    label: 'Patinillo (Paso entre plantas)',
+    shortLabel: 'Patinillo',
+    prefix: 'PV',
+    subtitle: 'Canalización vertical · Todas las plantas',
+    defaultWidth: 44,
+    defaultHeight: 44,
+    canCable: false,
+    standardNote:
+      'Canalización vertical (TIA-569) que comunica las plantas. Por aquí sube el troncal (backbone) entre armarios. Aparece en todas las plantas en la misma posición: para cablear entre plantas, haz clic en él mientras trazas el cable, cambia de planta y termina en el destino.',
+  },
+  {
     type: 'tray',
     category: 'distribution',
     label: 'Canaleta (Bloque)',
@@ -251,6 +280,26 @@ export const PALETTE_ITEMS: PaletteItemDef[] = [
       'Elemento arquitectónico de planta para delimitar cuartos de telecomunicaciones (ER/TR), pasillos y áreas de trabajo.',
   },
 ];
+
+export const MAX_FLOORS = 6;
+export const DEFAULT_FLOOR_HEIGHT_M = 3.5;
+
+export function floorLabel(floor: number): string {
+  return floor === 0 ? 'Planta baja' : `Planta ${floor}`;
+}
+
+export function floorShortLabel(floor: number): string {
+  return `P${floor}`;
+}
+
+export function elementFloor(el: { floor?: number }): number {
+  return el.floor ?? 0;
+}
+
+/** El patinillo atraviesa todas las plantas; el resto de elementos está en una sola. */
+export function isOnFloor(el: CanvasElement, floor: number): boolean {
+  return el.type === 'riser' || elementFloor(el) === floor;
+}
 
 export function getPaletteDef(type: ElementType): PaletteItemDef {
   return PALETTE_ITEMS.find((item) => item.type === type) ?? PALETTE_ITEMS[0];
