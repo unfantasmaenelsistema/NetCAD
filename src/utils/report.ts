@@ -154,7 +154,8 @@ export function buildFloorSvg(input: ReportInput, floor: number): string {
       `<polyline points="${pts(s.pts)}" fill="none" stroke="${color}" stroke-width="${(2.5 * k).toFixed(1)}" stroke-linejoin="round"${spec.dashed ? ` stroke-dasharray="${8 * k} ${5 * k}"` : ''}/>`
     );
   }
-  // Equipos
+  // Equipos (las etiquetas van al final, encima de todo, con borde blanco para leerse)
+  const labels: string[] = [];
   for (const e of els.filter((x) => x.type !== 'wall' && x.type !== 'tray')) {
     const hw = e.width / 2;
     const hh = e.height / 2;
@@ -178,12 +179,13 @@ export function buildFloorSvg(input: ReportInput, floor: number): string {
       e.type === 'workstation'
         ? ''
         : plan.spaceId.get(e.id) ?? (plan.elementLabels.get(e.id) ?? []).join(' · ');
-    out.push(
-      `<text x="${tx}" y="${e.y + 4 * k}" font-size="${fs(12)}" font-family="monospace"><tspan font-weight="700" fill="#0F172A">${esc(
+    labels.push(
+      `<text x="${tx}" y="${e.y + 4 * k}" font-size="${fs(12)}" font-family="monospace" paint-order="stroke" stroke="#fff" stroke-width="${fs(3)}" stroke-linejoin="round"><tspan font-weight="700" fill="#0F172A">${esc(
         e.code
       )}</tspan>${tag ? `<tspan fill="#6D28D9" font-size="${fs(10.5)}"> ${esc(tag)}</tspan>` : ''}</text>`
     );
   }
+  out.push(...labels);
   // Barra de escala: 5 m
   const sx = minX + pad;
   const sy = contentBottom + pad + 30 * k;
