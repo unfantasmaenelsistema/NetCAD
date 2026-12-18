@@ -5,6 +5,7 @@ import {
   ClipboardCheck,
   Download,
   ExternalLink,
+  FileText,
   Flag,
   PackageCheck,
   Share2,
@@ -24,8 +25,10 @@ interface HeaderBarProps {
   onRunAudit: () => void;
   onOpenBom: () => void;
   onOpenGuide: () => void;
+  onOpenReport: () => void;
   elementCount: number;
-  issueCount: number;
+  /** null en modo examen: el contador queda oculto. */
+  issueCount: number | null;
   bomTotalEur: number;
 }
 
@@ -39,6 +42,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onRunAudit,
   onOpenBom,
   onOpenGuide,
+  onOpenReport,
   elementCount,
   issueCount,
   bomTotalEur,
@@ -155,19 +159,35 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           type="button"
           onClick={onRunAudit}
           className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-            issueCount > 0
+            issueCount === null
+              ? 'bg-violet-600/20 hover:bg-violet-600/30 text-violet-200 border-violet-500/50'
+              : issueCount > 0
               ? 'bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border-amber-500/60'
               : 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border-emerald-500/50'
           }`}
-          title="Ejecutar diagnóstico normativo TIA/EIA-568 y verificar CTF"
+          title={
+            issueCount === null
+              ? 'Modo examen: abrir la auditoría termina el examen y muestra todas las pistas'
+              : 'Ejecutar diagnóstico normativo TIA/EIA-568 y verificar CTF'
+          }
         >
           <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
           <span>Auditoría</span>
-          {issueCount > 0 && (
+          {issueCount !== null && issueCount > 0 && (
             <span className="font-mono tabular-nums text-[11px] text-amber-300">
               ({issueCount})
             </span>
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenReport}
+          className="px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+          title="Memoria técnica para entregar: planos, enlaces, etiquetas, auditoría y presupuesto (imprimir o guardar como PDF)"
+        >
+          <FileText className="w-3.5 h-3.5 text-violet-300" />
+          <span>Informe</span>
         </button>
 
         <button
@@ -209,7 +229,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           title="Importar plano guardado desde archivo JSON"
         >
           <Upload className="w-3.5 h-3.5 text-slate-400" />
-          <span>Importar</span>
+          <span className="sr-only 2xl:not-sr-only">Importar</span>
         </button>
 
         <button
@@ -220,7 +240,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           title="Vaciar todos los elementos del lienzo"
         >
           <Trash2 className="w-3.5 h-3.5 text-slate-400" />
-          <span>Limpiar</span>
+          <span className="sr-only 2xl:not-sr-only">Limpiar</span>
         </button>
 
         <button

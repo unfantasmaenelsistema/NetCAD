@@ -2,10 +2,11 @@ import {
   CableCategory,
   CableLink,
   CanvasElement,
+  elementFloor,
   pxToMeters,
   TrayPath,
 } from '../types/cabling';
-import { computePolylineMetrics, evaluateCableTia568 } from './pathing';
+import { computePolylineMetrics, evaluateCableTia568, riserOf } from './pathing';
 
 export interface UnitPriceCatalog {
   spoolCat5e305m: number;
@@ -21,6 +22,7 @@ export interface UnitPriceCatalog {
   consolidationPoint: number;
   rackMdf42u: number;
   rackIdf24u: number;
+  riserFirestop: number;
 }
 
 export const DEFAULT_UNIT_PRICES: UnitPriceCatalog = {
@@ -37,6 +39,7 @@ export const DEFAULT_UNIT_PRICES: UnitPriceCatalog = {
   consolidationPoint: 35,
   rackMdf42u: 480,
   rackIdf24u: 260,
+  riserFirestop: 25,
 };
 
 export type BomPriceKey = keyof UnitPriceCatalog;
@@ -95,7 +98,7 @@ export function computeBom(
     const to = elementMap.get(cab.toId);
     if (!from || !to) continue;
 
-    const evalRes = evaluateCableTia568(cab, from, to);
+    const evalRes = evaluateCableTia568(cab, from, to, riserOf(cab, elementMap));
     rawMetersByCat[cab.category] =
       (rawMetersByCat[cab.category] ?? 0) + evalRes.permanentLinkM;
 
@@ -187,6 +190,9 @@ export function computeBom(
   const mdfCount = elements.filter((e) => e.type === 'rack_mdf').length;
   const idfCount = elements.filter((e) => e.type === 'rack_idf').length;
   const cpCount = elements.filter((e) => e.type === 'consolidation_point').length;
+  const riserCount = elements.filter((e) => e.type === 'riser').length;
+  const topFloor = elements.reduce((max, e) => Math.max(max, elementFloor(e)), 0);
+  const firestopCount = riserCount * topFloor;
 
   const items: BomLineItem[] = [];
 
@@ -343,6 +349,20 @@ export function computeBom(
       unit: 'ud',
       unitPrice: prices.consolidationPoint,
       subtotal: Number((cpCount * prices.consolidationPoint).toFixed(2)),
+    });
+  }
+
+  if (firestopCount > 0) {
+    items.push({
+      id: 'bom-riser',
+      priceKey: 'riserFirestop',
+      category: 'Canalización',
+      description: 'Sellado cortafuegos de patinillo',
+      detail: `${riserCount} patinillo(s) × ${topFloor} forjado(s) atravesado(s)`,
+      quantity: firestopCount,
+      unit: 'ud',
+      unitPrice: prices.riserFirestop,
+      subtotal: Number((firestopCount * prices.riserFirestop).toFixed(2)),
     });
   }
 

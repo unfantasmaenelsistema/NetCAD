@@ -4,14 +4,20 @@ import {
   AlertTriangle,
   Cable,
   Check,
+  Building2,
   Crosshair,
   Grid,
   Hand,
+  Image as ImageIcon,
   ImageDown,
   Maximize2,
+  Minus,
   MousePointer2,
+  Plus,
   Redo2,
   Route,
+  Ruler,
+  Tag,
   Undo2,
   X,
   ZoomIn,
@@ -22,8 +28,13 @@ import {
   CableCategory,
   CableLink,
   CanvasElement,
+  DEFAULT_FLOOR_HEIGHT_M,
+  elementFloor,
   ElementType,
+  floorLabel,
+  floorShortLabel,
   getPaletteDef,
+  isOnFloor,
   MINOR_GRID_PX,
   PIXELS_PER_METER,
   Point,
@@ -40,16 +51,30 @@ import {
   evaluateCableTia568,
   findNearestTraySnap,
   getAllTraySegments,
-  getCablePolylinePoints,
+  getCableFloorPoints,
+  getCableRoute,
   getTrayIntermediateCorners,
+  riserOf,
   TraySnapHit,
 } from '../utils/pathing';
 import { CanvasElementSymbol } from './CadSymbols';
+import { buildDistanceField, distanceBand } from '../utils/distanceMap';
+import { computeTrayFill } from '../utils/trayFill';
+import { buildTia606Plan } from '../utils/labels606';
+import { calibrateBackground, FloorBackground, readBackgroundFile } from '../utils/background';
+
+const DISTANCE_COLORS = { ok: '#16A34A', limit: '#F59E0B', over: '#DC2626' } as const;
 
 interface FloorPlanCanvasProps {
   elements: CanvasElement[];
   trayPaths: TrayPath[];
   cables: CableLink[];
+  activeFloor: number;
+  floorCount: number;
+  canRemoveTopFloor: boolean;
+  onChangeFloor: (floor: number) => void;
+  onAddFloor: () => void;
+  onRemoveTopFloor: () => void;
   selectedId: string | null;
   selectedTrayId: string | null;
   selectedCableId: string | null;
@@ -76,7 +101,8 @@ interface FloorPlanCanvasProps {
     fromId: string,
     toId: string,
     waypoints: Point[],
-    snappedToTrayIds: string[]
+    snappedToTrayIds: string[],
+    riserLeg?: { riserId: string; waypointsAfter: Point[] }
   ) => void;
   onResetView: () => void;
   canUndo: boolean;
@@ -84,6 +110,18 @@ interface FloorPlanCanvasProps {
   onUndo: () => void;
   onRedo: () => void;
   onBeginDragHistory: () => void;
+  /** Plano de fondo de la planta activa. */
+  background: FloorBackground | null;
+  backgroundNotSaved: boolean;
+  onSetBackground: (bg: FloorBackground | null) => void;
+  /** Edición en vivo de vértices (sin historial: se guarda con onBeginDragHistory). */
+  onSetTrayPoints: (id: string, points: Point[]) => void;
+  onSetCableWaypoints: (
+    id: string,
+    patch: Pick<CableLink, 'waypoints'> | Pick<CableLink, 'waypointsAfter'>
+  ) => void;
+  /** Modo examen: sin colores de fallo, avisos ni llenado hasta comprobar el reto. */
+  hideHints?: boolean;
 }
 
 type DragInteraction =
@@ -102,6 +140,33 @@ type DragInteraction =
       initialWidth: number;
     }
   | {
+      /** Extremo de una canaleta: se alarga o acorta en la dirección de su tramo. */
+      kind: 'trayEnd';
+      trayId: string;
+      index: number;
+      points: Point[];
+    }
+  | {
+      /** Tramo de canaleta: se desplaza en perpendicular (sigue siendo ortogonal). */
+      kind: 'traySeg';
+      trayId: string;
+      segIndex: number;
+      points: Point[];
+    }
+  | {
+      kind: 'cableWp';
+      cableId: string;
+      field: 'waypoints' | 'waypointsAfter';
+      index: number;
+      points: Point[];
+    }
+  | {
+      kind: 'bg';
+      startWorld: Point;
+      startX: number;
+      startY: number;
+    }
+  | {
       kind: 'pan';
       startClientX: number;
       startClientY: number;
@@ -111,15 +176,26 @@ type DragInteraction =
 
 interface CableDraftState {
   fromId: string;
+  fromFloor: number;
   waypoints: Point[];
   snappedTrayIds: string[];
   lastSnap: TraySnapHit | null;
+  /** Patinillo por el que sube el cable (a partir de ahí `waypoints` es el tramo nuevo). */
+  riserId?: string;
+  /** Tramo ya fijado en la planta de origen, del origen al patinillo. */
+  preWaypoints?: Point[];
 }
 
 export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   elements,
-  trayPaths,
+  trayPaths: allTrayPaths,
   cables,
+  activeFloor,
+  floorCount,
+  canRemoveTopFloor,
+  onChangeFloor,
+  onAddFloor,
+  onRemoveTopFloor,
   selectedId,
   selectedTrayId,
   selectedCableId,
@@ -149,6 +225,12 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   onUndo,
   onRedo,
   onBeginDragHistory,
+  background,
+  backgroundNotSaved,
+  onSetBackground,
+  onSetTrayPoints,
+  onSetCableWaypoints,
+  hideHints = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
@@ -165,6 +247,21 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   const [cableDraft, setCableDraft] = useState<CableDraftState | null>(null);
   const [hoveredCableId, setHoveredCableId] = useState<string | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
+  const [showDistances, setShowDistances] = useState(false);
+  const [show606, setShow606] = useState(false);
+  // Plano de fondo: panel, modo (mover o calibrar) y los dos puntos de la calibración
+  const [bgPanelOpen, setBgPanelOpen] = useState(false);
+  const [bgMode, setBgMode] = useState<'none' | 'move' | 'calibrate'>('none');
+  const [calibPts, setCalibPts] = useState<Point[]>([]);
+  const [calibM, setCalibM] = useState('');
+  const [bgError, setBgError] = useState<string | null>(null);
+  const bgFileRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!background) {
+      setBgMode('none');
+      setCalibPts([]);
+    }
+  }, [background]);
 
   // Measure canvas container for architectural rulers
   useEffect(() => {
@@ -186,10 +283,65 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     return map;
   }, [elements]);
 
-  const allTraySegments = useMemo(
-    () => getAllTraySegments(trayPaths, elements),
-    [trayPaths, elements]
+  // Solo se dibuja y se edita la planta activa (el patinillo aparece en todas)
+  const floorElements = useMemo(
+    () => elements.filter((el) => isOnFloor(el, activeFloor)),
+    [activeFloor, elements]
   );
+  const trayPaths = useMemo(
+    () => allTrayPaths.filter((tp) => (tp.floor ?? 0) === activeFloor),
+    [activeFloor, allTrayPaths]
+  );
+
+  const allTraySegments = useMemo(
+    () => getAllTraySegments(trayPaths, floorElements),
+    [trayPaths, floorElements]
+  );
+
+  // Etiquetas TIA-606 (solo se calculan con el botón activado)
+  const tia606 = useMemo(
+    () => (show606 ? buildTia606Plan(elements, cables) : null),
+    [cables, elements, show606]
+  );
+  const tagOf = (el: CanvasElement): string | null => {
+    if (!tia606) return null;
+    const space = tia606.spaceId.get(el.id);
+    if (space) return space;
+    const labels = tia606.elementLabels.get(el.id);
+    return labels && labels.length > 0 ? labels.join(' · ') : null;
+  };
+
+  // Llenado de cada canaleta (se marca en el plano si pasa del 40 %)
+  const trayFill = useMemo(
+    () => computeTrayFill(elements, allTrayPaths, cables),
+    [allTrayPaths, cables, elements]
+  );
+
+  // Mapa de distancias al armario más cercano de la planta (por canaleta)
+  const distanceField = useMemo(
+    () => (showDistances ? buildDistanceField(floorElements, allTraySegments) : null),
+    [allTraySegments, floorElements, showDistances]
+  );
+  const cursorDistance =
+    distanceField && cursorWorld ? distanceField.distanceAt(cursorWorld) : null;
+
+  // Puntos de paso editables del cable seleccionado en esta planta
+  const editableCable = useMemo(() => {
+    if (toolMode !== 'select' || !selectedCableId) return null;
+    const cab = cables.find((c) => c.id === selectedCableId);
+    const from = cab ? elementMap.get(cab.fromId) : undefined;
+    const to = cab ? elementMap.get(cab.toId) : undefined;
+    if (!cab || !from || !to) return null;
+    const fromFloor = elementFloor(from);
+    const toFloor = elementFloor(to);
+    if (cab.viaRiserId && fromFloor !== toFloor) {
+      if (activeFloor === fromFloor) return { cab, field: 'waypoints' as const, points: cab.waypoints };
+      if (activeFloor === toFloor)
+        return { cab, field: 'waypointsAfter' as const, points: cab.waypointsAfter ?? [] };
+      return null;
+    }
+    return activeFloor === fromFloor ? { cab, field: 'waypoints' as const, points: cab.waypoints } : null;
+  }, [activeFloor, cables, elementMap, selectedCableId, toolMode]);
 
   const activeTraySnap = useMemo(() => {
     if (toolMode !== 'cable' || !cursorRawWorld || allTraySegments.length === 0) {
@@ -250,6 +402,15 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       setDraftTrayPoints([]);
     }
   }, [toolMode]);
+
+  // Al cambiar de planta: la canaleta en curso se descarta; el cable solo sigue si ya
+  // ha entrado en el patinillo (si no, no tendría por dónde subir)
+  useEffect(() => {
+    setDraftTrayPoints([]);
+    setCableDraft((prev) =>
+      prev && !prev.riserId && prev.fromFloor !== activeFloor ? null : prev
+    );
+  }, [activeFloor]);
 
   const clientToWorld = useCallback(
     (clientX: number, clientY: number) => {
@@ -340,15 +501,38 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   }, [cursorWorld, draftTrayPoints, toolMode]);
 
   const cableStartEl = cableDraft ? elementMap.get(cableDraft.fromId) ?? null : null;
+  const draftRiser = cableDraft?.riserId ? elementMap.get(cableDraft.riserId) ?? null : null;
+  // Punto desde el que sigue el trazado: el patinillo si el cable ya ha subido por él
+  const draftOrigin: Point | null = draftRiser
+    ? { x: draftRiser.x, y: draftRiser.y }
+    : cableStartEl
+    ? { x: cableStartEl.x, y: cableStartEl.y }
+    : null;
+  // Tramo ya fijado en la planta de origen (origen → patinillo)
+  const draftPreLegPoints = useMemo(() => {
+    if (!cableDraft || !draftRiser || !cableStartEl) return null;
+    return ensureOrthogonalPoints([
+      { x: cableStartEl.x, y: cableStartEl.y },
+      ...(cableDraft.preWaypoints ?? []),
+      { x: draftRiser.x, y: draftRiser.y },
+    ]);
+  }, [cableDraft, cableStartEl, draftRiser]);
+  const draftFixedM = useMemo(() => {
+    if (!cableDraft || !draftRiser || !draftPreLegPoints) return 0;
+    const vertical =
+      Math.abs(activeFloor - cableDraft.fromFloor) *
+      (draftRiser.floorHeightM ?? DEFAULT_FLOOR_HEIGHT_M);
+    return computePolylineMetrics(draftPreLegPoints).totalM + vertical;
+  }, [activeFloor, cableDraft, draftPreLegPoints, draftRiser]);
 
   const liveCablePreviewPoints = useMemo(() => {
-    if (toolMode !== 'cable' || !cableDraft || !cableStartEl || !cursorWorld) {
+    if (toolMode !== 'cable' || !cableDraft || !draftOrigin || !cursorWorld) {
       return null;
     }
     const anchor =
       cableDraft.waypoints.length > 0
         ? cableDraft.waypoints[cableDraft.waypoints.length - 1]
-        : { x: cableStartEl.x, y: cableStartEl.y };
+        : draftOrigin;
 
     let nextTarget: Point;
     let intermediateCorners: Point[] = [];
@@ -371,12 +555,12 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     }
 
     return ensureOrthogonalPoints([
-      { x: cableStartEl.x, y: cableStartEl.y },
+      draftOrigin,
       ...cableDraft.waypoints,
       ...intermediateCorners,
       nextTarget,
     ]);
-  }, [activeTraySnap, cableDraft, cableStartEl, cursorWorld, toolMode]);
+  }, [activeTraySnap, cableDraft, cursorWorld, draftOrigin, toolMode]);
 
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     const isMiddleClick = e.button === 1;
@@ -388,6 +572,23 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         startClientY: e.clientY,
         initialPanX: pan.x,
         initialPanY: pan.y,
+      });
+      return;
+    }
+
+    // Plano de fondo: marcar los puntos de la calibración o arrastrar la imagen
+    if (background && bgMode === 'calibrate' && e.button === 0) {
+      const p = clientToWorld(e.clientX, e.clientY);
+      setCalibPts((prev) => (prev.length >= 2 ? [p] : [...prev, p]));
+      return;
+    }
+    if (background && bgMode === 'move' && e.button === 0) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragState({
+        kind: 'bg',
+        startWorld: clientToWorld(e.clientX, e.clientY),
+        startX: background.x,
+        startY: background.y,
       });
       return;
     }
@@ -415,9 +616,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       const anchor =
         cableDraft.waypoints.length > 0
           ? cableDraft.waypoints[cableDraft.waypoints.length - 1]
-          : cableStartEl
-          ? { x: cableStartEl.x, y: cableStartEl.y }
-          : snapped;
+          : draftOrigin ?? snapped;
 
       const snapHit = findNearestTraySnap(
         rawWorld,
@@ -524,6 +723,19 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
 
     if (toolMode === 'cable') {
       const def = getPaletteDef(el.type);
+      if (el.type === 'riser') {
+        // El cable entra en el patinillo: desde aquí se puede cambiar de planta
+        if (cableDraft && !cableDraft.riserId) {
+          setCableDraft({
+            ...cableDraft,
+            riserId: el.id,
+            preWaypoints: cableDraft.waypoints,
+            waypoints: [],
+            lastSnap: null,
+          });
+        }
+        return;
+      }
       if (!def.canCable) {
         if (el.type === 'tray' && cableDraft) {
           const rawWorld = clientToWorld(e.clientX, e.clientY);
@@ -536,9 +748,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
             const anchor =
               cableDraft.waypoints.length > 0
                 ? cableDraft.waypoints[cableDraft.waypoints.length - 1]
-                : cableStartEl
-                ? { x: cableStartEl.x, y: cableStartEl.y }
-                : snapHit.point;
+                : draftOrigin ?? snapHit.point;
             const elbow =
               anchor.x !== snapHit.point.x && anchor.y !== snapHit.point.y
                 ? [{ x: snapHit.point.x, y: anchor.y }, snapHit.point]
@@ -559,6 +769,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       if (!cableDraft) {
         setCableDraft({
           fromId: el.id,
+          fromFloor: elementFloor(el),
           waypoints: [],
           snappedTrayIds: [],
           lastSnap: null,
@@ -567,6 +778,23 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         onSelectTray(null);
         onSelectCable(null);
       } else if (cableDraft.fromId === el.id) {
+        setCableDraft(null);
+      } else if (cableDraft.riserId && draftRiser) {
+        const pre = cableDraft.preWaypoints ?? [];
+        if (elementFloor(el) === cableDraft.fromFloor) {
+          // Ha pasado por el patinillo pero termina en la misma planta: es un cable normal
+          onCreateCable(
+            cableDraft.fromId,
+            el.id,
+            [...pre, { x: draftRiser.x, y: draftRiser.y }, ...cableDraft.waypoints],
+            cableDraft.snappedTrayIds
+          );
+        } else {
+          onCreateCable(cableDraft.fromId, el.id, pre, cableDraft.snappedTrayIds, {
+            riserId: draftRiser.id,
+            waypointsAfter: cableDraft.waypoints,
+          });
+        }
         setCableDraft(null);
       } else {
         onCreateCable(
@@ -643,10 +871,130 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         snapValue(dragState.initialWidth + projectedDelta * 2, snapEnabled)
       );
       onResizeElement(dragState.id, nextWidth);
+    } else if (dragState.kind === 'bg') {
+      if (!background) return;
+      onSetBackground({
+        ...background,
+        x: Math.round(dragState.startX + rawWorld.x - dragState.startWorld.x),
+        y: Math.round(dragState.startY + rawWorld.y - dragState.startWorld.y),
+      });
+    } else if (dragState.kind === 'trayEnd') {
+      const pts = dragState.points.map((p) => ({ ...p }));
+      const i = dragState.index;
+      const j = i === 0 ? 1 : pts.length - 2;
+      const horizontal = pts[i].y === pts[j].y;
+      const next = horizontal
+        ? { x: snapValue(rawWorld.x, snapEnabled), y: pts[i].y }
+        : { x: pts[i].x, y: snapValue(rawWorld.y, snapEnabled) };
+      if (next.x === pts[j].x && next.y === pts[j].y) return;
+      pts[i] = next;
+      onSetTrayPoints(dragState.trayId, pts);
+    } else if (dragState.kind === 'traySeg') {
+      const pts = dragState.points.map((p) => ({ ...p }));
+      const k = dragState.segIndex;
+      const horizontal = pts[k].y === pts[k + 1].y;
+      if (horizontal) {
+        const y = snapValue(rawWorld.y, snapEnabled);
+        pts[k] = { ...pts[k], y };
+        pts[k + 1] = { ...pts[k + 1], y };
+      } else {
+        const x = snapValue(rawWorld.x, snapEnabled);
+        pts[k] = { ...pts[k], x };
+        pts[k + 1] = { ...pts[k + 1], x };
+      }
+      onSetTrayPoints(dragState.trayId, pts);
+    } else if (dragState.kind === 'cableWp') {
+      const hit = findNearestTraySnap(rawWorld, allTraySegments, 14 / Math.max(zoom, 0.35));
+      const p = hit
+        ? hit.point
+        : { x: snapValue(rawWorld.x, snapEnabled), y: snapValue(rawWorld.y, snapEnabled) };
+      const pts = dragState.points.map((q, idx) => (idx === dragState.index ? p : q));
+      onSetCableWaypoints(
+        dragState.cableId,
+        dragState.field === 'waypoints' ? { waypoints: pts } : { waypointsAfter: pts }
+      );
     }
   };
 
+  /** Quita puntos repetidos seguidos y los que quedan en mitad de una recta. */
+  const cleanOrthogonal = (pts: Point[]): Point[] => {
+    const out: Point[] = [];
+    for (const p of pts) {
+      const n = out.length;
+      if (n > 0 && out[n - 1].x === p.x && out[n - 1].y === p.y) continue;
+      if (n >= 2) {
+        const a = out[n - 2];
+        const b = out[n - 1];
+        if ((a.x === b.x && b.x === p.x) || (a.y === b.y && b.y === p.y)) out.pop();
+      }
+      out.push({ ...p });
+    }
+    return out.length >= 2 ? out : pts;
+  };
+
+  const startTrayDrag = (
+    e: React.PointerEvent<SVGElement>,
+    tp: TrayPath,
+    kind: 'trayEnd' | 'traySeg',
+    index: number
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    onBeginDragHistory();
+    e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);
+    if (kind === 'trayEnd') {
+      setDragState({ kind, trayId: tp.id, index, points: tp.points.map((p) => ({ ...p })) });
+      return;
+    }
+    // Si un vecino es paralelo al tramo, se duplica el vértice compartido para que al moverlo
+    // aparezca un codo a 90° en vez de un tramo en diagonal
+    const pts = tp.points.map((p) => ({ ...p }));
+    let k = index;
+    const isH = (a: Point, b: Point) => a.y === b.y;
+    const segH = isH(pts[k], pts[k + 1]);
+    if (k > 0 && isH(pts[k - 1], pts[k]) === segH) {
+      pts.splice(k, 0, { ...pts[k] });
+      k += 1;
+    }
+    if (k + 2 < pts.length && isH(pts[k + 1], pts[k + 2]) === segH) {
+      pts.splice(k + 1, 0, { ...pts[k + 1] });
+    }
+    setDragState({ kind, trayId: tp.id, segIndex: k, points: pts });
+  };
+
+  // Doble pulsación sobre un punto de paso: se quita (el dblclick no llega al tirador porque
+  // el lienzo captura el puntero al empezar a arrastrar)
+  const lastWpTapRef = useRef<{ key: string; t: number } | null>(null);
+  const startCableWpDrag = (
+    e: React.PointerEvent<SVGElement>,
+    cableId: string,
+    field: 'waypoints' | 'waypointsAfter',
+    index: number,
+    points: Point[]
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    const key = `${cableId}:${field}:${index}`;
+    const now = performance.now();
+    const last = lastWpTapRef.current;
+    lastWpTapRef.current = { key, t: now };
+    if (last && last.key === key && now - last.t < 400) {
+      lastWpTapRef.current = null;
+      onBeginDragHistory();
+      const rest = points.filter((_, idx) => idx !== index);
+      onSetCableWaypoints(cableId, field === 'waypoints' ? { waypoints: rest } : { waypointsAfter: rest });
+      return;
+    }
+    onBeginDragHistory();
+    e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);
+    setDragState({ kind: 'cableWp', cableId, field, index, points: points.map((p) => ({ ...p })) });
+  };
+
   const handleSvgPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (dragState && (dragState.kind === 'trayEnd' || dragState.kind === 'traySeg')) {
+      const tp = allTrayPaths.find((t) => t.id === dragState.trayId);
+      if (tp) onSetTrayPoints(tp.id, cleanOrthogonal(tp.points));
+    }
     if (dragState) {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -657,37 +1005,51 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const factor = e.deltaY < 0 ? 1.1 : 0.9;
-    const nextZoom = Math.min(2.5, Math.max(0.15, Number((zoom * factor).toFixed(2))));
+  // Zoom con la rueda: escucha nativa no pasiva (React registra onWheel como pasivo y
+  // preventDefault fallaba). Pan y zoom van en refs para encadenar varios giros seguidos
+  // sin esperar al siguiente render.
+  const viewRef = useRef({ pan, zoom });
+  viewRef.current = { pan, zoom };
+  const onPanChangeRef = useRef(onPanChange);
+  const onZoomChangeRef = useRef(onZoomChange);
+  onPanChangeRef.current = onPanChange;
+  onZoomChangeRef.current = onZoomChange;
 
-    const pointerX = e.clientX - rect.left;
-    const pointerY = e.clientY - rect.top;
-    const worldX = (pointerX - pan.x) / zoom;
-    const worldY = (pointerY - pan.y) / zoom;
-
-    onZoomChange(nextZoom);
-    onPanChange({
-      x: pointerX - worldX * nextZoom,
-      y: pointerY - worldY * nextZoom,
-    });
-  };
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const { pan: curPan, zoom: curZoom } = viewRef.current;
+      const factor = e.deltaY < 0 ? 1.1 : 0.9;
+      const nextZoom = Math.min(2.5, Math.max(0.15, Number((curZoom * factor).toFixed(2))));
+      const pointerX = e.clientX - rect.left;
+      const pointerY = e.clientY - rect.top;
+      const worldX = (pointerX - curPan.x) / curZoom;
+      const worldY = (pointerY - curPan.y) / curZoom;
+      const nextPan = { x: pointerX - worldX * nextZoom, y: pointerY - worldY * nextZoom };
+      viewRef.current = { pan: nextPan, zoom: nextZoom };
+      onZoomChangeRef.current(nextZoom);
+      onPanChangeRef.current(nextPan);
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
 
   const sortedElements = useMemo(() => {
     const order: Record<ElementType, number> = {
       wall: 0,
       tray: 1,
       consolidation_point: 2,
+      riser: 2,
       outlet: 3,
       rack_mdf: 4,
       rack_idf: 4,
       workstation: 5,
     };
-    return [...elements].sort((a, b) => order[a.type] - order[b.type]);
-  }, [elements]);
+    return [...floorElements].sort((a, b) => order[a.type] - order[b.type]);
+  }, [floorElements]);
 
   const cursorStyle =
     dragState?.kind === 'pan' || toolMode === 'pan' || spacePressed
@@ -711,8 +1073,10 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
 
   const liveCableMetrics = useMemo(() => {
     if (!liveCablePreviewPoints) return null;
-    return computePolylineMetrics(liveCablePreviewPoints);
-  }, [liveCablePreviewPoints]);
+    const m = computePolylineMetrics(liveCablePreviewPoints);
+    // Si el cable ya ha subido por el patinillo, el total incluye el tramo anterior y el vertical
+    return { ...m, totalM: Number((m.totalM + draftFixedM).toFixed(2)) };
+  }, [draftFixedM, liveCablePreviewPoints]);
 
   // Hovered cable educational tooltip data
   const hoveredCableTooltip = useMemo(() => {
@@ -722,7 +1086,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     const from = elementMap.get(cab.fromId);
     const to = elementMap.get(cab.toId);
     if (!from || !to) return null;
-    const evaluation = evaluateCableTia568(cab, from, to);
+    const evaluation = evaluateCableTia568(cab, from, to, riserOf(cab, elementMap));
     return {
       code: `${from.code} → ${to.code}`,
       evaluation,
@@ -742,12 +1106,12 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     let maxX = 1000;
     let maxY = 640;
 
-    if (elements.length > 0 || trayPaths.length > 0) {
+    if (floorElements.length > 0 || trayPaths.length > 0) {
       minX = Infinity;
       minY = Infinity;
       maxX = -Infinity;
       maxY = -Infinity;
-      elements.forEach((el) => {
+      floorElements.forEach((el) => {
         const halfW = el.width / 2 + 50;
         const halfH = el.height / 2 + 50;
         minX = Math.min(minX, el.x - halfW);
@@ -792,10 +1156,13 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'plano-cableado-estructurado.svg';
+    a.download =
+      floorCount > 1
+        ? `plano-cableado-estructurado-${floorShortLabel(activeFloor)}.svg`
+        : 'plano-cableado-estructurado.svg';
     a.click();
     URL.revokeObjectURL(url);
-  }, [elements, trayPaths]);
+  }, [activeFloor, floorCount, floorElements, trayPaths]);
 
   return (
     <main id="netcad-canvas" className="flex-1 relative flex flex-col bg-[#F3F5F8] overflow-hidden select-none">
@@ -917,43 +1284,6 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           </div>
         </div>
 
-        {/* Active Drawing Controls */}
-        {toolMode === 'tray_draw' && draftTrayPoints.length > 0 && (
-          <div className="flex items-center gap-1.5 shrink-0">
-            {draftTrayPoints.length >= 2 && (
-              <button
-                type="button"
-                onClick={finishTrayDraft}
-                className="px-2.5 py-1 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded flex items-center gap-1 whitespace-nowrap cursor-pointer"
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>Terminar</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setDraftTrayPoints([])}
-              className="px-2 py-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>Cancelar</span>
-            </button>
-          </div>
-        )}
-
-        {toolMode === 'cable' && cableDraft && (
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setCableDraft(null)}
-              className="px-2 py-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>Cancelar ruta</span>
-            </button>
-          </div>
-        )}
-
         {/* Grid Snap, History, Zoom & Vector Export Controls */}
         <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex items-center bg-slate-950 border border-slate-800 rounded-md overflow-hidden">
@@ -991,6 +1321,53 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           >
             <Grid className="w-3.5 h-3.5" />
             <span>Rejilla</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowDistances((v) => !v)}
+            aria-pressed={showDistances}
+            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              showDistances
+                ? 'bg-slate-800 border-emerald-500/70 text-emerald-300'
+                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Colorear el plano según los metros de cable hasta el armario más cercano de la planta (por canaleta)"
+          >
+            <Ruler className="w-3.5 h-3.5" />
+            <span>Distancias</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShow606((v) => !v)}
+            aria-pressed={show606}
+            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              show606
+                ? 'bg-slate-800 border-violet-500/70 text-violet-300'
+                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Mostrar las etiquetas TIA-606 de armarios, tomas y puestos (planta+armario-panel+puerto)"
+          >
+            <Tag className="w-3.5 h-3.5" />
+            <span>TIA-606</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBgPanelOpen((v) => !v)}
+            aria-pressed={bgPanelOpen}
+            aria-expanded={bgPanelOpen}
+            aria-controls="netcad-bg-panel"
+            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              bgPanelOpen || background
+                ? 'bg-slate-800 border-amber-500/60 text-amber-200'
+                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Cargar el plano real del edificio como fondo de esta planta y calibrar su escala"
+          >
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span>Fondo</span>
           </button>
 
           <div className="flex items-center bg-slate-950 border border-slate-800 rounded-md overflow-hidden">
@@ -1043,7 +1420,6 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        onWheel={handleWheel}
         className={`flex-1 relative overflow-hidden ${cursorStyle}`}
       >
         {/* Top Architectural Meter Ruler */}
@@ -1090,6 +1466,46 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           className="absolute top-0 left-0 w-6 h-6 bg-slate-300 border-r border-b border-slate-400/70 z-20 flex items-center justify-center text-[9px] font-mono text-slate-700"
         >
           m
+        </div>
+
+        {/* Controles del trazado en curso: flotan sobre el plano para no ensanchar la barra
+            (si la barra crece aparece su scroll y el plano baja a mitad de un trazado) */}
+        <div className="absolute top-8 left-8 z-20 flex items-center gap-1.5">
+          {toolMode === 'tray_draw' && draftTrayPoints.length > 0 && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {draftTrayPoints.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={finishTrayDraft}
+                  className="px-2.5 py-1 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Terminar</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDraftTrayPoints([])}
+                className="px-2 py-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancelar</span>
+              </button>
+            </div>
+          )}
+
+          {toolMode === 'cable' && cableDraft && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCableDraft(null)}
+                className="px-2 py-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancelar ruta</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Main Interactive SVG Floor Plan */}
@@ -1146,7 +1562,41 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           />
 
           {/* World Coordinate Space */}
-          <g data-world-root="true" transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+          <g
+            data-world-root="true"
+            transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}
+            pointerEvents={background && bgMode !== 'none' ? 'none' : undefined}
+          >
+            {/* Plano real de fondo (debajo de todo) */}
+            {background && (
+              <image
+                href={background.dataUrl}
+                x={background.x}
+                y={background.y}
+                width={background.width}
+                height={background.height}
+                opacity={background.opacity}
+                preserveAspectRatio="none"
+                pointerEvents="none"
+                data-floor-background="true"
+              />
+            )}
+            {/* Mapa de distancias al armario (debajo de todo, no captura clics) */}
+            {distanceField && distanceField.cells.length > 0 && (
+              <g pointerEvents="none" opacity={0.3} data-distance-map="true">
+                {distanceField.cells.map((c) => (
+                  <rect
+                    key={`${c.x},${c.y}`}
+                    x={c.x}
+                    y={c.y}
+                    width={distanceField.cellPx}
+                    height={distanceField.cellPx}
+                    fill={DISTANCE_COLORS[distanceBand(c.m)]}
+                  />
+                ))}
+              </g>
+            )}
+
             {/* Origin Crosshair */}
             <line x1={-20} y1={0} x2={40} y2={0} stroke="#94A3B8" strokeWidth={1.2} />
             <line x1={0} y1={-20} x2={0} y2={40} stroke="#94A3B8" strokeWidth={1.2} />
@@ -1156,6 +1606,14 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
               const isTraySelected = tp.id === selectedTrayId;
               const pointsStr = tp.points.map((p) => `${p.x},${p.y}`).join(' ');
               const metrics = computePolylineMetrics(tp.points);
+              const fill = trayFill.get(tp.id);
+              const fillColor = hideHints
+                ? null
+                : fill?.status === 'error' ? '#DC2626' : fill?.status === 'warning' ? '#F59E0B' : null;
+              const longest = metrics.segments.reduce<(typeof metrics.segments)[number] | null>(
+                (best, seg) => (!best || seg.lengthPx > best.lengthPx ? seg : best),
+                null
+              );
 
               return (
                 <g
@@ -1172,8 +1630,8 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                   <polyline
                     points={pointsStr}
                     fill="none"
-                    stroke={isTraySelected ? '#0284C7' : '#64748B'}
-                    strokeWidth={tp.widthPx + 4}
+                    stroke={isTraySelected ? '#0284C7' : fillColor ?? '#64748B'}
+                    strokeWidth={tp.widthPx + (fillColor ? 6 : 4)}
                     strokeLinecap="square"
                     strokeLinejoin="miter"
                   />
@@ -1194,19 +1652,6 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                     strokeLinejoin="miter"
                   />
 
-                  {isTraySelected &&
-                    tp.points.map((pt, idx) => (
-                      <rect
-                        key={idx}
-                        x={pt.x - 4}
-                        y={pt.y - 4}
-                        width={8}
-                        height={8}
-                        fill="#FFFFFF"
-                        stroke="#0284C7"
-                        strokeWidth={1.5}
-                      />
-                    ))}
 
                   {metrics.segments.map((seg, idx) =>
                     seg.lengthM >= 0.75 ? (
@@ -1233,6 +1678,26 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                         </text>
                       </g>
                     ) : null
+                  )}
+
+                  {fillColor && fill && longest && (
+                    <g
+                      transform={`translate(${longest.mid.x}, ${longest.mid.y + tp.widthPx / 2 + 14})`}
+                      pointerEvents="none"
+                    >
+                      <rect x={-34} y={-8} width={68} height={14} rx={2} fill={fillColor} />
+                      <text
+                        x={0}
+                        y={2}
+                        textAnchor="middle"
+                        fill="#FFFFFF"
+                        fontSize="8"
+                        fontWeight="700"
+                        fontFamily="JetBrains Mono, monospace"
+                      >
+                        Llenado {fill.fillPct.toFixed(0)}%
+                      </text>
+                    </g>
                   )}
                 </g>
               );
@@ -1295,15 +1760,20 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
               const to = elementMap.get(cable.toId);
               if (!from || !to) return null;
 
-              const polyPoints = getCablePolylinePoints(cable, from, to);
+              const riser = riserOf(cable, elementMap);
+              const route = getCableRoute(cable, from, to, riser);
+              const polyPoints = getCableFloorPoints(route, activeFloor);
+              if (!polyPoints) return null;
               const metrics = computePolylineMetrics(polyPoints);
-              const evalRes = evaluateCableTia568(cable, from, to);
+              const evalRes = evaluateCableTia568(cable, from, to, riser);
               const spec = CABLE_SPECS[cable.category] ?? CABLE_SPECS.Cat6;
               const isCableSelected = cable.id === selectedCableId;
               const pointsStr = polyPoints.map((p) => `${p.x},${p.y}`).join(' ');
 
-              const isError = evalRes.status === 'error';
-              const isWarning = evalRes.status === 'warning';
+              // En modo examen el cable se dibuja siempre como si estuviera bien
+              const isError = !hideHints && evalRes.status === 'error';
+              const isWarning = !hideHints && evalRes.status === 'warning';
+              const isViolation = !hideHints && evalRes.isPermanentLinkViolation;
               const strokeColor = isError ? '#DC2626' : spec.stroke;
 
               // Anchor warning badge at longest segment midpoint
@@ -1329,7 +1799,9 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                   }}
                   className="cursor-pointer"
                 >
-                  <title>{evalRes.tooltipSummary}</title>
+                  <title>
+                    {hideHints ? `${from.code} → ${to.code} · modo examen` : evalRes.tooltipSummary}
+                  </title>
 
                   {/* Hit Target */}
                   <polyline
@@ -1372,11 +1844,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                     strokeWidth={isCableSelected ? 3.2 : isError ? 3 : 2.4}
                     strokeDasharray={spec.dashed ? '7 3.5' : undefined}
                     strokeLinejoin="round"
-                    className={
-                      evalRes.isPermanentLinkViolation
-                        ? 'animate-cable-violation'
-                        : undefined
-                    }
+                    className={isViolation ? 'animate-cable-violation' : undefined}
                   />
 
                   {/* Per-segment distance tags */}
@@ -1410,7 +1878,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                   )}
 
                   {/* Explicit Normative Warning Banner on Canvas */}
-                  {evalRes.primaryWarningText && anchorSeg && (
+                  {!hideHints && evalRes.primaryWarningText && anchorSeg && (
                     <g
                       transform={`translate(${anchorSeg.mid.x}, ${
                         anchorSeg.mid.y - 21
@@ -1461,6 +1929,53 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                 </g>
               );
             })}
+
+            {/* Etiqueta de cada patinillo: cuántos cables suben o bajan por él en esta planta */}
+            {floorCount > 1 &&
+              floorElements
+                .filter((el) => el.type === 'riser')
+                .map((riser) => {
+                  const through = cables.filter((c) => {
+                    if (c.viaRiserId !== riser.id) return false;
+                    const from = elementMap.get(c.fromId);
+                    const to = elementMap.get(c.toId);
+                    if (!from || !to) return false;
+                    const lo = Math.min(elementFloor(from), elementFloor(to));
+                    const hi = Math.max(elementFloor(from), elementFloor(to));
+                    return lo !== hi && activeFloor >= lo && activeFloor <= hi;
+                  }).length;
+                  const h = riser.floorHeightM ?? DEFAULT_FLOOR_HEIGHT_M;
+                  const text = `↕ ${through} cable${through === 1 ? '' : 's'} · ${h.toFixed(1)} m/planta`;
+                  return (
+                    <g
+                      key={`riser-badge-${riser.id}`}
+                      transform={`translate(${riser.x}, ${riser.y - riser.height / 2 - 14})`}
+                      pointerEvents="none"
+                    >
+                      <rect
+                        x={-text.length * 2.6 - 6}
+                        y={-8}
+                        width={text.length * 5.2 + 12}
+                        height={15}
+                        rx={3}
+                        fill="#312E81"
+                        stroke="#FFFFFF"
+                        strokeWidth={0.9}
+                      />
+                      <text
+                        x={0}
+                        y={2.5}
+                        textAnchor="middle"
+                        fill="#EEF2FF"
+                        fontSize="8.5"
+                        fontWeight="600"
+                        fontFamily="JetBrains Mono, monospace"
+                      >
+                        {text}
+                      </text>
+                    </g>
+                  );
+                })}
 
             {/* Live Orthogonal Canaleta Draft Preview */}
             {toolMode === 'tray_draw' && draftTrayMetrics && draftTrayPoints.length > 0 && (
@@ -1531,6 +2046,22 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                 })()}
               </g>
             )}
+
+            {/* Tramo ya fijado hasta el patinillo (planta de origen) */}
+            {toolMode === 'cable' &&
+              cableDraft &&
+              draftPreLegPoints &&
+              activeFloor === cableDraft.fromFloor && (
+                <polyline
+                  points={draftPreLegPoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="none"
+                  stroke={activeSpec.stroke}
+                  strokeWidth={2.6}
+                  strokeDasharray="6 3"
+                  strokeLinejoin="round"
+                  pointerEvents="none"
+                />
+              )}
 
             {/* Live Routed Cable Draft Preview */}
             {toolMode === 'cable' &&
@@ -1606,6 +2137,32 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                       isCableSource={isCableSource}
                     />
 
+                    {(() => {
+                      const tag = tagOf(el);
+                      if (!tag) return null;
+                      const w = tag.length * 5.3 + 12;
+                      return (
+                        <g
+                          transform={`rotate(${-el.rotation}) translate(0, ${-Math.max(hw, hh) - 13})`}
+                          pointerEvents="none"
+                          data-tia606={tag}
+                        >
+                          <rect x={-w / 2} y={-8} width={w} height={14} rx={3} fill="#6D28D9" />
+                          <text
+                            x={0}
+                            y={2}
+                            textAnchor="middle"
+                            fill="#FFFFFF"
+                            fontSize="8.5"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, monospace"
+                          >
+                            {tag}
+                          </text>
+                        </g>
+                      );
+                    })()}
+
                     {isSelected && (
                       <g pointerEvents="none">
                         <rect
@@ -1640,6 +2197,121 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                   </g>
                 );
               })}
+
+            {/* Tiradores de edición: canaleta seleccionada y puntos de paso del cable */}
+            {toolMode === 'select' &&
+              (() => {
+                const tp = trayPaths.find((t) => t.id === selectedTrayId);
+                if (!tp || tp.points.length < 2) return null;
+                const hs = 5 / Math.max(zoom, 0.3);
+                const last = tp.points.length - 1;
+                return (
+                  <g data-edit-handles="tray">
+                    {tp.points.slice(0, -1).map((a, k) => {
+                      const b = tp.points[k + 1];
+                      const horizontal = a.y === b.y;
+                      const len = Math.hypot(b.x - a.x, b.y - a.y);
+                      if (len < hs * 6) return null;
+                      const mx = (a.x + b.x) / 2;
+                      const my = (a.y + b.y) / 2;
+                      return (
+                        <g
+                          key={`seg-${k}`}
+                          transform={`translate(${mx}, ${my})`}
+                          onPointerDown={(e) => startTrayDrag(e, tp, 'traySeg', k)}
+                          style={{ cursor: horizontal ? 'ns-resize' : 'ew-resize' }}
+                          data-tray-seg={k}
+                        >
+                          <circle r={hs * 2.2} fill="transparent" />
+                          <rect
+                            x={horizontal ? -hs * 1.6 : -hs * 0.7}
+                            y={horizontal ? -hs * 0.7 : -hs * 1.6}
+                            width={horizontal ? hs * 3.2 : hs * 1.4}
+                            height={horizontal ? hs * 1.4 : hs * 3.2}
+                            rx={hs * 0.5}
+                            fill="#0284C7"
+                            stroke="#FFFFFF"
+                            strokeWidth={hs * 0.3}
+                          />
+                        </g>
+                      );
+                    })}
+                    {[0, last].map((i) => {
+                      const j = i === 0 ? 1 : last - 1;
+                      const horizontal = tp.points[i].y === tp.points[j].y;
+                      return (
+                        <g
+                          key={`end-${i}`}
+                          transform={`translate(${tp.points[i].x}, ${tp.points[i].y})`}
+                          onPointerDown={(e) => startTrayDrag(e, tp, 'trayEnd', i)}
+                          style={{ cursor: horizontal ? 'ew-resize' : 'ns-resize' }}
+                          data-tray-end={i}
+                        >
+                          <circle r={hs * 2.2} fill="transparent" />
+                          <rect
+                            x={-hs}
+                            y={-hs}
+                            width={hs * 2}
+                            height={hs * 2}
+                            fill="#FFFFFF"
+                            stroke="#0284C7"
+                            strokeWidth={hs * 0.4}
+                          />
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })()}
+
+            {editableCable &&
+              (() => {
+                const hs = 5 / Math.max(zoom, 0.3);
+                const { cab, field, points } = editableCable;
+                return (
+                  <g data-edit-handles="cable">
+                    {points.map((p, i) => (
+                      <g
+                        key={i}
+                        transform={`translate(${p.x}, ${p.y})`}
+                        onPointerDown={(e) => startCableWpDrag(e, cab.id, field, i, points)}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        style={{ cursor: 'move' }}
+                        data-cable-wp={i}
+                      >
+                        <circle r={hs * 2.2} fill="transparent" />
+                        <circle r={hs * 1.1} fill="#FFFFFF" stroke="#0284C7" strokeWidth={hs * 0.45} />
+                        <title>Arrastra para mover el punto de paso · doble clic para quitarlo</title>
+                      </g>
+                    ))}
+                  </g>
+                );
+              })()}
+
+            {/* Puntos de calibración del fondo */}
+            {bgMode === 'calibrate' && calibPts.length > 0 && (
+              <g pointerEvents="none" data-calibration="true">
+                {calibPts.length === 2 && (
+                  <line
+                    x1={calibPts[0].x}
+                    y1={calibPts[0].y}
+                    x2={calibPts[1].x}
+                    y2={calibPts[1].y}
+                    stroke="#F59E0B"
+                    strokeWidth={2 / Math.max(zoom, 0.3)}
+                    strokeDasharray={`${6 / Math.max(zoom, 0.3)} ${4 / Math.max(zoom, 0.3)}`}
+                  />
+                )}
+                {calibPts.map((p, i) => (
+                  <g key={i} transform={`translate(${p.x}, ${p.y}) scale(${1 / Math.max(zoom, 0.3)})`}>
+                    <circle r={6} fill="#F59E0B" stroke="#FFFFFF" strokeWidth={2} />
+                    <text x={9} y={-8} fill="#B45309" fontSize="12" fontWeight="700">
+                      {i === 0 ? 'A' : 'B'}
+                    </text>
+                  </g>
+                ))}
+              </g>
+            )}
 
             {/* Magnetic Snap Indicator */}
             {toolMode === 'cable' && activeTraySnap && (
@@ -1716,11 +2388,12 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         </svg>
 
         {/* Empty Canvas Helper Overlay */}
-        {elements.length === 0 && trayPaths.length === 0 && (
+        {floorElements.filter((el) => el.type !== 'riser').length === 0 &&
+          trayPaths.length === 0 && (
           <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-6">
             <div className="bg-white/95 border border-slate-300 rounded-lg px-6 py-5 max-w-md text-center shadow-sm">
               <h3 className="font-display font-semibold text-sm text-slate-900 mb-1">
-                Plano de planta vacío
+                {floorCount > 1 ? `${floorLabel(activeFloor)} vacía` : 'Plano de planta vacío'}
               </h3>
               <p className="text-xs text-slate-600 leading-relaxed">
                 Arrastra un <strong>Rack MDF/IDF</strong> y{' '}
@@ -1731,8 +2404,79 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           </div>
         )}
 
+        {/* Selector de plantas (de arriba abajo, como un edificio) */}
+        {floorCount === 1 ? (
+          <button
+            id="netcad-floors"
+            type="button"
+            onClick={onAddFloor}
+            title="Añadir una planta encima (edificio de varias plantas)"
+            aria-label="Añadir planta"
+            className="absolute bottom-3 right-3 z-20 bg-slate-900/92 border border-slate-700/80 rounded-md shadow-sm px-2.5 py-1.5 text-xs text-slate-200 hover:text-white hover:bg-slate-800 flex items-center gap-1.5 cursor-pointer"
+          >
+            <Building2 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+            <Plus className="w-3 h-3" aria-hidden="true" />
+            <span>Planta</span>
+          </button>
+        ) : (
+        <div
+          id="netcad-floors"
+          className="absolute bottom-3 right-3 z-20 bg-slate-900/92 border border-slate-700/80 rounded-md shadow-sm p-1 flex flex-col gap-0.5 text-xs"
+          role="group"
+          aria-label="Plantas del edificio"
+        >
+          <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-slate-400">
+            <Building2 className="w-3 h-3" aria-hidden="true" />
+            <span>Plantas</span>
+          </div>
+          {Array.from({ length: floorCount }, (_, i) => floorCount - 1 - i).map((f) => (
+            <button
+              key={f}
+              type="button"
+              onClick={() => onChangeFloor(f)}
+              aria-pressed={f === activeFloor}
+              title={`Ver ${floorLabel(f)}`}
+              className={`px-2.5 py-1 rounded text-left font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                f === activeFloor
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+              }`}
+            >
+              <span className="font-mono">{floorShortLabel(f)}</span>
+              <span className="ml-1.5">{floorLabel(f)}</span>
+            </button>
+          ))}
+          <div className="flex items-center gap-0.5 pt-0.5 border-t border-slate-800 mt-0.5">
+            <button
+              type="button"
+              onClick={onAddFloor}
+              disabled={floorCount >= 6}
+              title="Añadir una planta encima"
+              aria-label="Añadir planta"
+              className="flex-1 p-1 rounded text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRemoveTopFloor}
+              disabled={!canRemoveTopFloor}
+              title={
+                canRemoveTopFloor
+                  ? 'Quitar la planta superior (está vacía)'
+                  : 'Solo se puede quitar la planta superior si está vacía'
+              }
+              aria-label="Quitar planta superior"
+              className="flex-1 p-1 rounded text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+        )}
+
         {/* Educational Hover Tooltip for Cables & TIA-568 Alerts */}
-        {hoveredCableTooltip && hoveredCableTooltip.evaluation.issues.length > 0 && (
+        {!hideHints && hoveredCableTooltip && hoveredCableTooltip.evaluation.issues.length > 0 && (
           <div className="absolute top-9 right-4 max-w-sm bg-slate-900/95 border border-slate-700 rounded-md p-3 shadow-lg pointer-events-none z-20 space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-xs font-mono">
               <span className="text-slate-200 font-semibold">
@@ -1764,6 +2508,249 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           </div>
         )}
 
+        {/* Panel del plano de fondo */}
+        {bgPanelOpen && (
+          <div
+            id="netcad-bg-panel"
+            role="region"
+            aria-label="Plano de fondo"
+            className="absolute top-8 right-4 z-30 w-72 bg-slate-900/95 border border-slate-700 rounded-md shadow-lg p-3 space-y-2.5 text-xs text-slate-200"
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-100">Plano de fondo · {floorLabel(activeFloor)}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setBgPanelOpen(false);
+                  setBgMode('none');
+                }}
+                className="p-1 rounded hover:bg-slate-800 text-slate-400 cursor-pointer"
+                aria-label="Cerrar el panel del plano de fondo"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <input
+              ref={bgFileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              aria-label="Elegir la imagen del plano"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                try {
+                  setBgError(null);
+                  const origin = background ? { x: background.x, y: background.y } : { x: 0, y: 0 };
+                  const bg = await readBackgroundFile(file, origin);
+                  onSetBackground(bg);
+                  setCalibPts([]);
+                  setBgMode('calibrate');
+                } catch (err) {
+                  setBgError(err instanceof Error ? err.message : 'No se pudo cargar la imagen.');
+                }
+              }}
+            />
+            {!background ? (
+              <>
+                <p className="text-slate-400 leading-relaxed">
+                  Carga una foto o captura del plano del edificio (PNG, JPG o WebP) y dibuja encima.
+                  Después marca una medida conocida para ajustar la escala.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => bgFileRef.current?.click()}
+                  className="w-full px-3 py-1.5 font-medium text-amber-950 bg-amber-400 hover:bg-amber-300 rounded cursor-pointer"
+                >
+                  Cargar imagen…
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="text-slate-400 truncate" title={background.name}>
+                  {background.name} · {pxToMeters(background.width).toFixed(1)} ×{' '}
+                  {pxToMeters(background.height).toFixed(1)} m
+                </div>
+                <div>
+                  <label htmlFor="bg-opacity" className="flex justify-between text-slate-400 mb-1">
+                    <span>Opacidad</span>
+                    <span className="font-mono">{Math.round(background.opacity * 100)} %</span>
+                  </label>
+                  <input
+                    id="bg-opacity"
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={Math.round(background.opacity * 100)}
+                    onChange={(e) =>
+                      onSetBackground({ ...background, opacity: Number(e.target.value) / 100 })
+                    }
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={bgMode === 'calibrate'}
+                    onClick={() => {
+                      setCalibPts([]);
+                      setBgMode((m) => (m === 'calibrate' ? 'none' : 'calibrate'));
+                    }}
+                    className={`px-2 py-1.5 rounded border cursor-pointer ${
+                      bgMode === 'calibrate'
+                        ? 'bg-amber-400 text-amber-950 border-amber-300'
+                        : 'bg-slate-800 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    Calibrar escala
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={bgMode === 'move'}
+                    onClick={() => setBgMode((m) => (m === 'move' ? 'none' : 'move'))}
+                    className={`px-2 py-1.5 rounded border cursor-pointer ${
+                      bgMode === 'move'
+                        ? 'bg-amber-400 text-amber-950 border-amber-300'
+                        : 'bg-slate-800 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    Mover fondo
+                  </button>
+                </div>
+
+                {bgMode === 'calibrate' && (
+                  <div className="bg-slate-950 border border-amber-500/40 rounded p-2 space-y-1.5" role="status">
+                    {calibPts.length < 2 ? (
+                      <p className="text-amber-200 leading-relaxed">
+                        Haz clic en el plano sobre los dos extremos de una medida que conozcas (una
+                        pared, una puerta): punto {calibPts.length === 0 ? 'A' : 'B'}.
+                      </p>
+                    ) : (
+                      <form
+                        className="space-y-1.5"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const m = parseFloat(calibM.replace(',', '.'));
+                          if (!(m > 0)) return;
+                          onSetBackground(calibrateBackground(background, calibPts[0], calibPts[1], m));
+                          setCalibPts([]);
+                          setBgMode('none');
+                        }}
+                      >
+                        <label htmlFor="bg-calib-m" className="block text-amber-200">
+                          ¿Cuántos metros hay de A a B? (ahora mide{' '}
+                          {pxToMeters(
+                            Math.hypot(calibPts[1].x - calibPts[0].x, calibPts[1].y - calibPts[0].y)
+                          ).toFixed(2)}{' '}
+                          m)
+                        </label>
+                        <div className="flex gap-1.5">
+                          <input
+                            id="bg-calib-m"
+                            type="text"
+                            inputMode="decimal"
+                            value={calibM}
+                            onChange={(e) => setCalibM(e.target.value)}
+                            placeholder="p. ej. 12,5"
+                            className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono focus:outline-none focus:border-amber-400"
+                          />
+                          <button
+                            type="submit"
+                            className="px-2.5 py-1 font-medium text-amber-950 bg-amber-400 hover:bg-amber-300 rounded cursor-pointer"
+                          >
+                            Aplicar
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                )}
+                {bgMode === 'move' && (
+                  <p className="text-amber-200 leading-relaxed" role="status">
+                    Arrastra en el plano para colocar la imagen. Vuelve a pulsar «Mover fondo» al
+                    terminar.
+                  </p>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => bgFileRef.current?.click()}
+                    className="px-2 py-1.5 rounded border bg-slate-800 border-slate-700 hover:bg-slate-700 cursor-pointer"
+                  >
+                    Cambiar imagen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetBackground(null)}
+                    className="px-2 py-1.5 rounded border bg-red-950/60 border-red-900/70 text-red-200 hover:bg-red-900/70 cursor-pointer"
+                  >
+                    Quitar fondo
+                  </button>
+                </div>
+              </>
+            )}
+            {bgError && <p className="text-red-300">{bgError}</p>}
+            {backgroundNotSaved && background && (
+              <p className="text-amber-300 leading-relaxed">
+                La imagen no cabe en el almacenamiento del navegador: se verá hasta que recargues.
+                Exporta el proyecto a JSON para conservarla.
+              </p>
+            )}
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              El fondo se guarda en este navegador y en el JSON exportado, no en el enlace para
+              compartir.
+            </p>
+          </div>
+        )}
+
+        {/* Leyenda del mapa de distancias */}
+        {distanceField && (
+          <div
+            id="netcad-distance-legend"
+            className="absolute bottom-14 left-9 z-20 max-w-[16rem] bg-slate-900/92 border border-slate-700/80 rounded-md shadow-sm px-3 py-2 text-xs text-slate-200 space-y-1.5 pointer-events-none"
+          >
+            <div className="font-semibold text-slate-100">
+              Distancia al armario{floorCount > 1 ? ` · ${floorLabel(activeFloor)}` : ''}
+            </div>
+            {distanceField.mode === 'none' ? (
+              <p className="text-amber-300 leading-relaxed">
+                Esta planta no tiene armario: no hay desde dónde medir. El cableado horizontal
+                termina en un armario de la misma planta.
+              </p>
+            ) : (
+              <>
+                <div className="flex items-center gap-3 font-mono tabular-nums">
+                  {(
+                    [
+                      ['ok', '≤ 55 m'],
+                      ['limit', '≤ 90 m'],
+                      ['over', '> 90 m'],
+                    ] as const
+                  ).map(([band, label]) => (
+                    <span key={band} className="flex items-center gap-1.5">
+                      <span
+                        className="w-3 h-3 rounded-sm"
+                        style={{ backgroundColor: DISTANCE_COLORS[band], opacity: 0.75 }}
+                      />
+                      {label}
+                    </span>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {distanceField.mode === 'tray'
+                    ? 'Desde el armario más cercano, por canaleta.'
+                    : 'Sin canaletas: en ángulo recto desde el armario.'}{' '}
+                  Verde: Cat6 a 10 Gbps. Ámbar: hasta 90 m. Mueve el armario y compara.
+                </p>
+              </>
+            )}
+          </div>
+        )}
+
         {/* Bottom-Left Live Coordinate & Real-Time Path Distance HUD */}
         <div className="absolute bottom-3 left-9 flex items-center gap-2 pointer-events-none">
           <div className="bg-slate-900/92 text-slate-200 border border-slate-700/80 rounded-md px-3 py-1.5 flex items-center gap-2.5 text-xs font-mono tabular-nums shadow-sm">
@@ -1772,6 +2759,20 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
               <span>
                 X: {pxToMeters(cursorWorld.x).toFixed(2)} m · Y:{' '}
                 {pxToMeters(cursorWorld.y).toFixed(2)} m
+                {cursorDistance && (
+                  <span
+                    className={
+                      distanceBand(cursorDistance.m) === 'over'
+                        ? 'text-red-400 font-semibold'
+                        : distanceBand(cursorDistance.m) === 'limit'
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
+                    }
+                  >
+                    {' '}
+                    · {cursorDistance.m.toFixed(1)} m a {cursorDistance.rackCode}
+                  </span>
+                )}
               </span>
             ) : (
               <span className="text-slate-400">1 celda = 1.00 m</span>
@@ -1806,6 +2807,11 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                     ? ' · ¡SUPERA 90m!'
                     : activeTraySnap
                     ? ` · Snap ${activeTraySnap.trayCode}`
+                    : ''}
+                  {draftRiser
+                    ? ` · Por ${draftRiser.code}: cambia de planta y elige el destino`
+                    : floorCount > 1
+                    ? ' · Para otra planta, pasa por el patinillo'
                     : ''}
                 </span>
               ) : (

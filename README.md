@@ -62,6 +62,10 @@ Desarrollado para funcionar íntegramente en el navegador y desplegarse de forma
 ### Diseño CAD y Topología (Fase 1)
 - **Paleta de Elementos**: Racks `MDF` (42U / 48 puertos) e `IDF` (24U / 24 puertos), Puestos de Trabajo (`PC`), Tomas/Rosetas `RJ45`, Puntos de Consolidación (`CP`), Canaletas y Muros estructurales.
 - **Drag & Drop y Edición Precisa**: Arrastra componentes al lienzo con ajuste opcional a la rejilla, rota en pasos de 90°, redimensiona muros/canaletas e inspecciona coordenadas métricas `X/Y` y ocupación de puertos en el Rack.
+- **Edificios de varias plantas**: Hasta 6 plantas con selector en el plano. Cada elemento y canaleta pertenece a una planta; el **Patinillo** (paso vertical) aparece en todas en la misma posición. Para cablear entre plantas se pasa por el patinillo y se cambia de planta sin soltar el cable; su longitud suma el tramo de cada planta más la altura entre plantas (3,5 m por defecto, editable en el patinillo).
+- **Mapa de distancias al armario**: Capa que colorea cada metro de la planta según la longitud de cable hasta el armario más cercano por canaleta (verde ≤ 55 m, ámbar ≤ 90 m, rojo > 90 m), con la distancia exacta bajo el cursor. Sirve para decidir dónde poner el armario antes de cablear.
+- **Plano real de fondo** (botón «Fondo»): carga una imagen del plano del edificio (PNG, JPG o WebP), ajusta su opacidad y **calibra la escala** marcando dos puntos de una cota conocida y escribiendo cuántos metros hay entre ellos. Se guarda por planta en el navegador y en el JSON (no en el enlace `?map=`, que sería enorme).
+- **Edición de vértices**: arrastra el extremo o un tramo de una canaleta seleccionada (se mantiene ortogonal) y los puntos de paso de un cable seleccionado (se pegan a la canaleta si los acercas); doble clic en un punto de paso lo quita. «Trazar por canaleta» recalcula el recorrido más corto del cable por las bandejas.
 - **Historial y Exportación Vectorial**: Deshacer / Rehacer (`Ctrl+Z` / `Ctrl+Y`) y exportación del plano completo a **SVG vectorial**, además de guardar/cargar topologías en **JSON**.
 
 ### Motor de Trazado y Categorías de Medios (Fase 2)
@@ -77,6 +81,10 @@ Desarrollado para funcionar íntegramente en el navegador y desplegarse de forma
 - **Regla de los 90 Metros (Enlace Permanente)**: Cualquier enlace horizontal en cobre que supere los `90.0 m` parpadea en rojo en el plano y muestra la alerta `¡Violación de Norma: Enlace Permanente > 90m!`. Si el enlace pasa por un **Punto de Consolidación**, se suma el recorrido completo `Rack → CP → Toma` (regla `TIA-568-PERM-90`): dos tramos de 60 m y 40 m ya no pasan por separado.
 - **Distancia mínima del Punto de Consolidación**: El CP debe estar al menos a `15 m` del cuarto de telecomunicaciones; si no, la auditoría avisa (`TIA-568-CP-15`).
 - **Cálculo de Canal Completo (≤ 100 m)**: Campos configurables para latiguillos (*Patch Cords*) en Área de Trabajo (`WA`) y Cuarto de Telecomunicaciones (`TR`), comprobando `Enlace + WA + TR ≤ 100 m`.
+- **Reglas entre plantas**: un cable que cambia de planta sin pasar por un patinillo es un error (`TIA-569-RISER`); el cableado horizontal no puede cambiar de planta, solo el troncal entre armarios (`TIA-568-HORIZ-PLANTA`); y cada planta con puestos necesita su armario (`TIA-569-TR-PLANTA`).
+- **Llenado de canaletas (TIA-569)**: cada canaleta tiene sección (20×10 a 300×100 mm). NetCAD suma la sección de los cables (Cat6 ≈ 6,2 mm, Cat6a ≈ 7,6 mm) en el tramo más cargado: aviso por encima del 40 % (`TIA-569-LLENADO-40`) y error por encima del 50 % (`TIA-569-LLENADO-50`).
+- **Puertos del armario**: capacidad editable (24 a 144 puertos en armarios, 6/12/24 en puntos de consolidación, 1/2/4 en tomas); más enlaces que puertos es un error (`CAP-PUERTOS`).
+- **Etiquetado TIA-606** (botón «TIA-606»): identificador de cada armario (`0A` = planta 0, armario A), puerto del panel en cada enlace horizontal (`0A-A01`, panel B a partir del puerto 25) y troncales `0A/1A-01`. El punto de consolidación pasa la etiqueta a la toma, y el panel del armario lista qué hay en cada puerto.
 - **Alertas de Velocidad y Atenuación**: Detecta intentos de `10GBASE-T` sobre `Cat5e` y atenuación de `Cat6` a `10 Gbps` por encima de `55 m`.
 - **Guía Técnica Integrada (`Guía TIA-568`)**: Diagrama visual Enlace Permanente vs. Canal Completo, tabla interactiva de código de colores **T568A / T568B** (pines 1–8) y referencia rápida de categorías y atajos.
 
@@ -87,11 +95,14 @@ Desarrollado para funcionar íntegramente en el navegador y desplegarse de forma
 
 ### Modo Academia (CTF) y Persistencia sin Backend (Fase 5)
 - **Persistencia en URL (`?map=base64...`)**: Cada cambio serializa la topología en JSON codificado en Base64 UTF-8 dentro de la barra de direcciones para compartir ejercicios o entregar soluciones con un clic.
-- **4 Escenarios Integrados**:
+- **5 Escenarios Integrados**:
   1. **Plano Libre (Demo)**: Oficina con rack MDF, punto de consolidación, roseta y dos puestos, para diseñar libremente.
   2. **Escenario 1 (Fácil)**: Conectar los 5 PCs al rack `MDF-01` sin errores TIA-568 y con la base imponible ≤ 1.000 €.
   3. **Escenario 2 (CTF)**: Plano pre-dibujado con un fallo normativo y otro de categoría ocultos; la Flag aparece al corregir ambos.
   4. **Escenario 3 (CTF Backbone)**: Ala remota a más de 100 m: hay que instalar un Rack `IDF`, unirlo al `MDF-01` con fibra `OM3/OM4` y llevar cada puesto al MDF o al IDF.
+  5. **Escenario 4 (CTF Dos Plantas)**: Edificio de 70 m con un único patinillo. Las tomas de la Planta 1 bajan en cobre hasta el MDF de la planta baja: hay que poner un `IDF` en la Planta 1, unirlo al MDF con fibra por el patinillo y recablear las tomas a ese IDF. Dónde se coloque el IDF importa: lejos del patinillo, las tomas del otro extremo superan los 55 m de Cat6 a 10 Gbps.
+- **Modo examen** (botón «Sin pistas» en la franja del reto): oculta los cables en rojo, los avisos del plano y del panel, el llenado y el contador de la auditoría hasta pulsar «Comprobar reto». Las medidas siguen visibles: decidir si cumplen es el ejercicio. El enlace compartido lleva `&examen=1`, así que el docente puede repartir el reto ya en modo examen.
+- **Informe para entregar** (botón «Informe»): memoria técnica imprimible o en PDF con portada editable (proyecto y autor/a), resumen, plano de cada planta con etiquetas TIA-606 y escala, tabla de enlaces, canaletas con su llenado, puertos de cada armario, auditoría y presupuesto con IVA. En modo examen sale sin estados ni auditoría.
 - **Comprobaciones de verdad**: Un puesto solo cuenta si llega al rack siguiendo los cables (directamente o por rosetas y puntos de consolidación); unir PCs entre sí no vale. En el Escenario 3 la fibra tiene que ir de `MDF` a `IDF`: un tramo de fibra cualquiera no es un troncal.
 
 <details>
@@ -100,6 +111,7 @@ Desarrollado para funcionar íntegramente en el navegador y desplegarse de forma
 - **Escenario 1 (Fácil)**: `CTF{5PC_BUDG3T_0K}`: conectar los 5 PCs al `MDF-01` por la canaleta central, sin errores ni advertencias, con la base imponible ≤ 1.000 €.
 - **Escenario 2 (CTF Error Oculto)**: `CTF{TIA568_RUL3S}`: acortar el enlace de `TO-03` (el desvío perimetral supera los 90 m de enlace permanente) y cambiar a `Cat6a` el enlace `10G` de `TO-02`, que va en `Cat5e`.
 - **Escenario 3 (CTF Backbone IDF)**: `CTF{IDF_B4CKB0N3_10G}`: instalar un `IDF` en el Ala Este, unirlo al `MDF-01` con **fibra OM3/OM4** y conectar los puestos lejanos al `IDF` y los cercanos al `MDF`, sin errores ni advertencias.
+- **Escenario 4 (CTF Dos Plantas)**: `CTF{UN_TR_P0R_PL4NT4}`: poner un `IDF` en la Planta 1 cerca del patinillo `PV-01` (p. ej. en `31,5 m, 4 m`), trazar la **fibra** `MDF-01 → PV-01 → IDF`, borrar los cuatro cables que bajan de la Planta 1 y conectar `TO-11…TO-14` al IDF por la canaleta de la Planta 1, sin errores ni advertencias.
 
 </details>
 
@@ -147,6 +159,25 @@ bun run build
 El proyecto usa `base: './'` en `vite.config.ts` y el flujo `.github/workflows/deploy.yml`: cada `push` a `main` instala con Bun (`bun install --frozen-lockfile`), comprueba los tipos, compila `dist/` y lo publica en https://unfantasmaenelsistema.github.io/NetCAD/ (en **Settings → Pages**, la fuente es **GitHub Actions**).
 
 ---
+
+## Novedades: varias plantas y mapa de distancias
+
+- **Plantas y patinillo**: selector de plantas abajo a la derecha (botón «+ Planta» si solo hay una), elemento **Patinillo** en la paleta y cables entre plantas que suben por él, con su tramo vertical en la longitud, la auditoría y el presupuesto (más una partida de sellado cortafuegos por forjado).
+- **Tres reglas nuevas**: `TIA-569-RISER`, `TIA-568-HORIZ-PLANTA` y `TIA-569-TR-PLANTA`.
+- **Escenario 4 (CTF Dos Plantas)**: una sola canalización vertical y una planta sin armario.
+- Los enlaces `?map=` y los JSON antiguos siguen cargando (todo va a la planta baja); los nuevos guardan `floorCount`.
+- **Mapa de distancias** (botón «Distancias»): colorea la planta según los metros de cable hasta el armario más cercano siguiendo las canaletas. Verde hasta 55 m (Cat6 a 10 Gbps), ámbar hasta 90 m (enlace permanente) y rojo por encima. La barra de abajo da la distancia exacta bajo el cursor. Mueve el armario y el mapa se recalcula al momento.
+- **Arreglos**: el plano ya no da un salto al empezar un cable o una canaleta (los botones «Cancelar ruta» y «Terminar» flotan sobre el plano) y el zoom con la rueda ya no da error en la consola.
+
+## Novedades: herramientas de proyecto
+
+- **Llenado de canaletas** con sección por canaleta y reglas del 40 % y 50 %.
+- **Puertos del armario** y regla `CAP-PUERTOS`.
+- **Etiquetado TIA-606** en el plano, en el panel del armario y en cada cable.
+- **Edición de vértices** de canaletas y cables, y «Trazar por canaleta».
+- **Plano real de fondo** con calibración de escala a dos puntos.
+- **Informe para entregar** (imprimir o guardar como PDF).
+- **Modo examen** («Sin pistas») para que los fallos no se vean hasta comprobar el reto.
 
 ## Novedades de la versión 2
 

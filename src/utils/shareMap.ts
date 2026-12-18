@@ -8,6 +8,8 @@ import {
 export interface SerializedMapState {
   v: number;
   scenarioId?: ScenarioId;
+  /** Número de plantas del edificio (v2; los enlaces v1 son de una sola planta). */
+  floorCount?: number;
   elements: CanvasElement[];
   trayPaths: TrayPath[];
   cables: CableLink[];
@@ -68,6 +70,7 @@ export function decodeMapFromBase64(encoded: string): SerializedMapState | null 
     return {
       v: typeof parsed.v === 'number' ? parsed.v : 1,
       scenarioId: parsed.scenarioId,
+      floorCount: typeof parsed.floorCount === 'number' ? parsed.floorCount : undefined,
       elements: parsed.elements,
       trayPaths: parsed.trayPaths,
       cables: parsed.cables,
